@@ -1,6 +1,6 @@
 //! Minimal Windows SDK Rich Edit bindings missing from windows-sys.
 #![allow(unsafe_op_in_unsafe_fn)]
-use super::{Palette, wide};
+use super::{NIGHT, Palette, wide};
 use gg_browser::document::{Document, Style};
 use std::ptr::null;
 use windows_sys::Win32::{
@@ -27,6 +27,7 @@ pub struct LinkNotice {
 
 #[repr(C)]
 #[derive(Default)]
+// CHARFORMAT2W layout from richedit.h.
 struct CharFormat {
     size: u32,
     mask: u32,
@@ -37,6 +38,17 @@ struct CharFormat {
     charset: u8,
     pitch: u8,
     face: [u16; 32],
+    weight: u16,
+    spacing: i16,
+    background: u32,
+    locale: u32,
+    cookie: u32,
+    style: i16,
+    kerning: u16,
+    underline_type: u8,
+    animation: u8,
+    author: u8,
+    underline_color: u8,
 }
 
 pub unsafe fn init(hwnd: HWND) {
@@ -64,7 +76,8 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
     SetWindowTextW(hwnd, content.as_ptr());
     let mut fmt = CharFormat {
         size: size_of::<CharFormat>() as u32,
-        mask: 0xe000_0025, // CFM_SIZE | CFM_COLOR | CFM_FACE | CFM_LINK | CFM_UNDERLINE | CFM_BOLD
+        mask: 0xe400_0025, // size, colors, face, link, underline and bold
+        background: p.paper,
         color: p.ink,
         height: 20 * points,
         ..Default::default()
@@ -83,7 +96,10 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
             SendMessageW(hwnd, WM_USER + 68, 1, &fmt as *const _ as isize);
         }
     }
-    fmt.mask = 0x4000_0024;
+    // Some Rich Edit implementations force system blue on CFE_LINK runs.
+    // Use a pale highlight in dark mode for contrast on both renderers.
+    fmt.mask = 0x4400_0024;
+    fmt.background = if NIGHT.get() { p.accent } else { p.paper };
     fmt.color = p.link;
     fmt.effects = 0x24;
     for span in &doc.spans {

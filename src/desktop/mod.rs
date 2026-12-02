@@ -68,7 +68,7 @@ impl Palette {
                 ink: rgb(229, 236, 229),
                 muted: rgb(153, 172, 168),
                 accent: rgb(155, 223, 180),
-                link: rgb(139, 219, 183),
+                link: rgb(13, 58, 49),
             }
         } else {
             Self {

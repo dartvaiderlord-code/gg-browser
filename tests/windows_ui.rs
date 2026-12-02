@@ -74,7 +74,7 @@ fn desktop_navigation() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let location = format!("http://{}/first", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        for expected in ["/first", "/second", "/first"] {
+        for expected in ["/first", "/second", "/first", "/search?q=rust+tabs"] {
             let (mut socket, _) = listener.accept().unwrap();
             let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
             assert_eq!(
@@ -87,7 +87,7 @@ fn desktop_navigation() {
                 }
             }
             let html = format!(
-                "<title>{expected}</title><h1>Article</h1><p>Read <a href='/second'>next</a></p>"
+                "<title>{expected}</title><h1>Article</h1><p>Read <a href='/second'>next</a></p><form action='/search'><input name='q' type='search'></form>"
             );
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).unwrap();
         }
@@ -139,6 +139,21 @@ fn desktop_navigation() {
         SendMessageW(GetDlgItem(window, 2), BM_CLICK, 0, 0);
         wait_for(|| text(window).starts_with("/first").then_some(()));
         assert_eq!(text(edit), location);
+        let query = GetDlgItem(window, 20);
+        assert_ne!(IsWindowVisible(query), 0);
+        SendMessageW(query, WM_SETTEXT, 0, w!("rust tabs") as LPARAM);
+        SendMessageW(GetDlgItem(window, 16), BM_CLICK, 0, 0);
+        wait_for(|| text(window).starts_with("Начальная страница").then_some(()));
+        assert_eq!(IsWindowVisible(query), 0);
+        SendMessageW(GetDlgItem(window, 17), BM_CLICK, 0, 0);
+        wait_for(|| text(window).starts_with("/first").then_some(()));
+        assert_eq!(text(query), "rust tabs");
+        SendMessageW(GetDlgItem(window, 18), BM_CLICK, 0, 0);
+        wait_for(|| {
+            text(window)
+                .starts_with("/search?q=rust+tabs")
+                .then_some(())
+        });
         PostMessageW(window, WM_CLOSE, 0, 0);
     }
     wait_for(|| app.0.try_wait().unwrap());

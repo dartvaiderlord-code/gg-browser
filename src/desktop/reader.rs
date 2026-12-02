@@ -1,6 +1,6 @@
 //! Minimal Windows SDK Rich Edit bindings missing from windows-sys.
 #![allow(unsafe_op_in_unsafe_fn)]
-use super::{NIGHT, Palette, wide};
+use super::{Palette, THEME, Theme, wide};
 use gg_browser::document::{Document, Style};
 use std::ptr::null;
 use windows_sys::Win32::{
@@ -76,7 +76,7 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
     SetWindowTextW(hwnd, content.as_ptr());
     let mut fmt = CharFormat {
         size: size_of::<CharFormat>() as u32,
-        mask: 0xe400_0025, // size, colors, face, link, underline and bold
+        mask: 0xe400_0027, // size, colors, face, link, underline and bold
         background: p.paper,
         color: p.ink,
         height: 20 * points,
@@ -88,7 +88,12 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
     SendMessageW(hwnd, WM_USER + 68, 1, &fmt as *const _ as isize);
     // Apply headings first so nested links retain their color and click behavior.
     for span in &doc.spans {
-        if matches!(span.style, Style::Heading | Style::Subheading) {
+        if matches!(span.style, Style::Bold | Style::Italic) {
+            fmt.mask = if span.style == Style::Bold { 1 } else { 2 };
+            fmt.effects = fmt.mask;
+            select(hwnd, span.start, span.end);
+            SendMessageW(hwnd, WM_USER + 68, 1, &fmt as *const _ as isize);
+        } else if matches!(span.style, Style::Heading | Style::Subheading) {
             fmt.mask = 0x8000_0001;
             fmt.effects = 1;
             fmt.height = 20 * (points + if span.style == Style::Heading { 13 } else { 5 });
@@ -99,7 +104,11 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
     // Some Rich Edit implementations force system blue on CFE_LINK runs.
     // Use a pale highlight in dark mode for contrast on both renderers.
     fmt.mask = 0x4400_0024;
-    fmt.background = if NIGHT.get() { p.accent } else { p.paper };
+    fmt.background = if THEME.get() != Theme::Light {
+        p.accent
+    } else {
+        p.paper
+    };
     fmt.color = p.link;
     fmt.effects = 0x24;
     for span in &doc.spans {

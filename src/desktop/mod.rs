@@ -1,6 +1,8 @@
 //! All window handles and GDI calls stay on the UI thread. The callback only paints
 //! or posts value-only events. Navigation state is owned by the outer message loop.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod context;
+mod pirate;
 mod reader;
 use gg_browser::{
     address,
@@ -37,6 +39,18 @@ const MENU: usize = 6;
 const DARK: usize = 10;
 const LARGER: usize = 11;
 const SMALLER: usize = 12;
+const RESET: usize = 13;
+const PIRATE: usize = 14;
+const LIGHT: usize = 15;
+const NEW_TAB: usize = 16;
+const CLOSE_TAB: usize = 17;
+const SEARCH: usize = 18;
+const SWITCH: u32 = WM_APP + 5;
+const BACKGROUND: u32 = WM_APP + 6;
+const CONTEXT: u32 = WM_APP + 7;
+const TABS_ID: usize = 19;
+const BANNER: usize = 21;
+const QUERY_ID: usize = 20;
 const ACTION: u32 = WM_APP + 1;
 const LINK: u32 = WM_APP + 2;
 const LAYOUT: u32 = WM_APP + 3;
@@ -58,10 +72,25 @@ struct Palette {
     accent: u32,
     link: u32,
 }
-thread_local! { static NIGHT: Cell<bool> = const { Cell::new(false) }; }
+thread_local! { static THEME: Cell<Theme> = const { Cell::new(Theme::Pirate) }; }
+#[derive(Clone, Copy, PartialEq)]
+enum Theme {
+    Pirate,
+    Dark,
+    Light,
+}
 impl Palette {
     fn current() -> Self {
-        if NIGHT.get() {
+        if THEME.get() == Theme::Pirate {
+            Self {
+                rail: rgb(36, 29, 23),
+                paper: rgb(25, 21, 18),
+                ink: rgb(247, 225, 192),
+                muted: rgb(208, 188, 155),
+                accent: rgb(231, 181, 93),
+                link: rgb(62, 40, 14),
+            }
+        } else if THEME.get() == Theme::Dark {
             Self {
                 rail: rgb(31, 38, 39),
                 paper: rgb(22, 28, 29),
@@ -90,13 +119,17 @@ fn preference_file() -> Option<PathBuf> {
             .join("appearance"),
     )
 }
-fn preferences() -> (bool, i32) {
+fn preferences() -> (Theme, i32) {
     let s = preference_file()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
     let mut fields = s.split_whitespace();
     (
-        fields.next() == Some("dark"),
+        match fields.next() {
+            Some("dark") => Theme::Dark,
+            Some("light") => Theme::Light,
+            _ => Theme::Pirate,
+        },
         fields
             .next()
             .and_then(|s| s.parse::<i32>().ok())
@@ -109,7 +142,14 @@ fn save_preferences(points: i32) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(
         path,
-        format!("{} {points}\n", if NIGHT.get() { "dark" } else { "light" }),
+        format!(
+            "{} {points}\n",
+            match THEME.get() {
+                Theme::Dark => "dark",
+                Theme::Light => "light",
+                Theme::Pirate => "pirate",
+            }
+        ),
     )
 }
 
@@ -129,6 +169,47 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let p = Palette::current();
     let dc = item.hDC;
     let id = item.CtlID as usize;
+    if id == BANNER {
+        pirate::banner(item);
+        return;
+    }
+    if id == TABS_ID {
+        let mut buf = [0u16; 96];
+        let mut tab = TCITEMW {
+            mask: TCIF_TEXT,
+            pszText: buf.as_mut_ptr(),
+            cchTextMax: buf.len() as i32,
+            ..Default::default()
+        };
+        SendMessageW(
+            item.hwndItem,
+            TCM_GETITEMW,
+            item.itemID as usize,
+            &mut tab as *mut _ as isize,
+        );
+        let selected = SendMessageW(item.hwndItem, TCM_GETCURSEL, 0, 0) == item.itemID as isize;
+        let mut r = item.rcItem;
+        FillRect(dc, &r, brush(dc, if selected { p.paper } else { p.rail }));
+        let saved = SaveDC(dc);
+        SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, if selected { p.ink } else { p.muted });
+        InflateRect(&mut r, -6, 0);
+        DrawTextW(
+            dc,
+            buf.as_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        if selected {
+            r.top = r.bottom - 2;
+            FillRect(dc, &r, brush(dc, p.accent));
+        }
+        RestoreDC(dc, saved);
+        return;
+    }
+
     let brand = id == BRAND || id == GO;
     let bg = if brand {
         p.accent
@@ -156,14 +237,19 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
             p.ink
         },
     );
-    let text = wide(&value(item.hwndItem));
-    DrawTextW(
-        dc,
-        text.as_ptr(),
-        -1,
-        &mut rect,
-        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-    );
+    if id == BRAND && THEME.get() == Theme::Pirate {
+        let size = rect.bottom - rect.top - 6;
+        pirate::flag(dc, (rect.right - size) / 2, 3, size);
+    } else {
+        let text = wide(&value(item.hwndItem));
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut rect,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+    }
     if item.itemState & ODS_FOCUS != 0 {
         InflateRect(&mut rect, -3, -3);
         DrawFocusRect(dc, &rect);
@@ -233,6 +319,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         }
         WM_NOTIFY => {
             let header = &*(lp as *const NMHDR);
+            if header.idFrom == TABS_ID && header.code == TCN_SELCHANGE {
+                let index = SendMessageW(header.hwndFrom, TCM_GETCURSEL, 0, 0);
+                PostMessageW(hwnd, SWITCH, index as usize, 0);
+            }
             if header.code == reader::EN_LINK {
                 let notice = &*(lp as *const reader::LinkNotice);
                 if notice.message == WM_LBUTTONUP {
@@ -255,6 +345,12 @@ struct Controls {
     edit: HWND,
     page: HWND,
     status: HWND,
+    banner: HWND,
+    tabs: HWND,
+    plus: HWND,
+    close: HWND,
+    query: HWND,
+    submit: HWND,
     buttons: [HWND; 6],
     font: HFONT,
     dpi: i32,
@@ -311,7 +407,49 @@ impl Controls {
                 null(),
             )
         };
-        let buttons = ["GG", "←", "→", "Обновить", "Открыть", "Вид"];
+        let init = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TAB_CLASSES,
+        };
+        InitCommonControlsEx(&init);
+        let tabs = child(
+            WC_TABCONTROLW,
+            "",
+            WS_TABSTOP | TCS_SINGLELINE | TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH,
+            TABS_ID,
+        );
+        let plus = child(w!("BUTTON"), "+", WS_TABSTOP | BS_OWNERDRAW as u32, NEW_TAB);
+        let close = child(
+            w!("BUTTON"),
+            "×",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            CLOSE_TAB,
+        );
+        let banner = child(
+            w!("STATIC"),
+            "Пиратский трактир — Каюта капитана",
+            13,
+            BANNER,
+        );
+        let query = child(w!("EDIT"), "", WS_TABSTOP | ES_AUTOHSCROLL as u32, QUERY_ID);
+        let submit = child(
+            w!("BUTTON"),
+            "Найти",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            SEARCH,
+        );
+        let buttons = [
+            if THEME.get() == Theme::Pirate {
+                "☠"
+            } else {
+                "GG"
+            },
+            "←",
+            "→",
+            "Обновить",
+            "Открыть",
+            "Вид",
+        ];
         let buttons = std::array::from_fn(|i| {
             child(
                 w!("BUTTON"),
@@ -330,7 +468,7 @@ impl Controls {
             8,
         );
         let status = child(w!("STATIC"), "", 0, 9);
-        if [edit, page, status]
+        if [edit, page, status, tabs, plus, close, query, submit, banner]
             .into_iter()
             .chain(buttons)
             .any(|h| h.is_null())
@@ -354,15 +492,31 @@ impl Controls {
             0,
             w!("Segoe UI"),
         );
-        for h in buttons.into_iter().chain([edit, status]) {
+        for h in buttons
+            .into_iter()
+            .chain([edit, status, tabs, plus, close, query, submit])
+        {
             SendMessageW(h, WM_SETFONT, font as usize, 0);
         }
         SendMessageW(edit, EM_SETLIMITTEXT, gg_browser::MAX_URL, 0);
         SendMessageW(edit, EM_SETCUEBANNER, 1, w!("Введите адрес сайта") as isize);
         SendMessageW(edit, EM_SETMARGINS, 3, 8 | (8 << 16));
         reader::init(page);
+        SendMessageW(query, EM_SETLIMITTEXT, 2048, 0);
+        for h in [edit, page, query] {
+            context::install(h, frame)?;
+        }
+        ShowWindow(banner, SW_HIDE);
+        ShowWindow(query, SW_HIDE);
+        ShowWindow(submit, SW_HIDE);
         Ok(Self {
             frame,
+            banner,
+            tabs,
+            plus,
+            close,
+            query,
+            submit,
             edit,
             page,
             status,
@@ -387,8 +541,35 @@ impl Controls {
         place(self.edit, s(224), s(15), (w - s(384)).max(s(40)), s(24));
         place(self.buttons[4], w - s(148), s(10), s(86), s(34));
         place(self.buttons[5], w - s(58), s(10), s(48), s(34));
-        let ph = (h - s(84)).max(1);
-        place(self.page, 0, s(54), w, ph);
+        let tab_width = s(145);
+        let count = SendMessageW(self.tabs, TCM_GETITEMCOUNT, 0, 0) as i32;
+        let width = (count.saturating_mul(tab_width) + s(6)).min(w - s(110));
+        SendMessageW(
+            self.tabs,
+            TCM_SETITEMSIZE,
+            0,
+            (tab_width | (s(23) << 16)) as isize,
+        );
+        place(self.tabs, s(12), s(52), width, s(28));
+        place(self.plus, width + s(18), s(51), s(34), s(28));
+        place(self.close, width + s(56), s(51), s(34), s(28));
+        let search = GetWindowLongW(self.query, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        let hero = GetWindowLongW(self.banner, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        let top = if hero {
+            let m = ((w - s(890)) / 2).max(s(16));
+            place(self.banner, m, s(90), w - 2 * m, s(96));
+            194
+        } else if search {
+            124
+        } else {
+            84
+        };
+        if search {
+            place(self.query, s(22), s(88), w - s(124), s(25));
+            place(self.submit, w - s(90), s(84), s(76), s(32));
+        }
+        let ph = (h - s(top + 30)).max(1);
+        place(self.page, 0, s(top), w, ph);
         let margin = ((w - s(790)) / 2).max(s(24));
         let rc = RECT {
             left: margin,
@@ -409,9 +590,32 @@ impl Controls {
         let menu = CreatePopupMenu();
         for (id, label, flags) in [
             (
+                PIRATE,
+                "Пиратский трактир",
+                if THEME.get() == Theme::Pirate {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            ),
+            (
+                LIGHT,
+                "Светлая тема",
+                if THEME.get() == Theme::Light {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            ),
+            (RESET, "Стандартный масштаб    Ctrl+0", 0),
+            (
                 DARK,
                 "Тёмная тема",
-                if NIGHT.get() { MF_CHECKED } else { 0 },
+                if THEME.get() == Theme::Dark {
+                    MF_CHECKED
+                } else {
+                    0
+                },
             ),
             (
                 LARGER,
@@ -446,81 +650,233 @@ impl Controls {
 
 fn home() -> Document {
     document::html(
-        r#"<title>Начальная страница</title><h1>GG Browser</h1>
+        if THEME.get() == Theme::Pirate {
+            r#"<title>Начальная страница</title><p>Введите адрес сайта или откройте новую вкладку.</p><h2>Порты захода</h2><p><a href="https://www.google.com/">Google</a> · <a href="https://ya.ru/">Яндекс</a> · <a href="https://ru.wikipedia.org/">Википедия</a></p>"#
+        } else {
+            r#"<title>Начальная страница</title><h1>GG Browser</h1>
         <p>Введите адрес в строку сверху или выберите сайт для чтения.</p>
         <h2>Открыть сайт</h2>
         <p><a href="https://ru.wikipedia.org/wiki/Заглавная_страница">Википедия</a></p>
         <p><a href="https://doc.rust-lang.org/book/">The Rust Programming Language</a></p>
         <p><a href="https://news.ycombinator.com/">Hacker News</a></p>
         <h2>Управление</h2><p>Ctrl + L — адресная строка. Alt + ← и Alt + → — история.
-        В меню «Вид» можно изменить тему и размер текста.</p>"#,
+        В меню «Вид» можно изменить тему и размер текста.</p>"#
+        },
         &address("example.org").unwrap(),
     )
 }
 
 type Load = (
+    usize,
     Navigation,
     String,
     std::time::Duration,
     Result<network::Page, String>,
 );
-struct Browser {
-    ui: Controls,
+struct Tab {
+    id: usize,
     doc: Document,
     history: History,
+    busy: bool,
+    status: String,
+    query: String,
+    address_draft: String,
+    scroll: POINT,
+}
+impl Tab {
+    fn new(id: usize) -> Self {
+        Self {
+            id,
+            doc: home(),
+            history: History::default(),
+            busy: false,
+            status: "Начальная страница".into(),
+            query: String::new(),
+            address_draft: HOME.to_owned(),
+            scroll: POINT::default(),
+        }
+    }
+    fn label(&self) -> &str {
+        if self.doc.title.is_empty() {
+            self.history.current()
+        } else {
+            &self.doc.title
+        }
+    }
+}
+struct Browser {
+    ui: Controls,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: usize,
+    pending: std::collections::VecDeque<(usize, Navigation, url::Url)>,
+    in_flight: usize,
     client: ureq::Agent,
     sender: mpsc::Sender<Load>,
-    busy: bool,
     points: i32,
     selected_link: Option<usize>,
 }
-
 impl Browser {
-    unsafe fn display(&mut self, status: &str) {
+    unsafe fn update_label(&self, index: usize, insert: bool) {
+        let tab = &self.tabs[index];
+        let label: String = tab.label().chars().take(32).collect();
+        let mut name = wide(&label);
+        let item = TCITEMW {
+            mask: TCIF_TEXT,
+            pszText: name.as_mut_ptr(),
+            ..Default::default()
+        };
+        SendMessageW(
+            self.ui.tabs,
+            if insert {
+                TCM_INSERTITEMW
+            } else {
+                TCM_SETITEMW
+            },
+            index,
+            &item as *const _ as isize,
+        );
+    }
+    unsafe fn create_tab(&mut self, background: bool) -> usize {
+        let index = self.tabs.len();
+        self.tabs.push(Tab::new(self.next_id));
+        self.next_id += 1;
+        self.update_label(index, true);
+        self.ui.layout();
+        if !background {
+            self.switch(index);
+            self.ui.address_focus();
+        }
+        index
+    }
+    unsafe fn switch(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs[self.active].address_draft = value(self.ui.edit);
+        self.tabs[self.active].query = value(self.ui.query);
+        SendMessageW(
+            self.ui.page,
+            WM_USER + 221,
+            0,
+            &mut self.tabs[self.active].scroll as *mut _ as isize,
+        );
+        self.active = index;
+        self.display();
+    }
+    unsafe fn close_tab(&mut self) {
+        if self.tabs.len() == 1 {
+            self.create_tab(true);
+        }
+        let closed = self.tabs.remove(self.active);
+        self.pending.retain(|(id, _, _)| *id != closed.id);
+        SendMessageW(self.ui.tabs, TCM_DELETEITEM, self.active, 0);
+        self.active = self.active.min(self.tabs.len() - 1);
+        self.display();
+    }
+    unsafe fn display(&mut self) {
+        let tab = &self.tabs[self.active];
+        ShowWindow(
+            self.ui.banner,
+            if THEME.get() == Theme::Pirate && tab.history.current() == HOME {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+        SendMessageW(self.ui.tabs, TCM_SETCURSEL, self.active, 0);
+        title(self.ui.query, &tab.query);
+        let visible = if let Some(f) = &tab.doc.search {
+            SendMessageW(
+                self.ui.query,
+                EM_SETCUEBANNER,
+                1,
+                wide(&f.label).as_ptr() as isize,
+            );
+            SW_SHOW
+        } else {
+            SW_HIDE
+        };
+        ShowWindow(self.ui.query, visible);
+        ShowWindow(self.ui.submit, visible);
+        self.ui.layout();
         reader::render(
             self.ui.page,
-            &self.doc,
+            &tab.doc,
             Palette::current(),
             self.points,
             false,
         );
-        title(self.ui.edit, self.history.current());
+        title(self.ui.edit, &tab.address_draft);
         title(
             self.ui.frame,
             &format!(
                 "{} — GG Browser",
-                if self.doc.title.is_empty() {
-                    self.history.current()
+                if tab.doc.title.is_empty() {
+                    tab.history.current()
                 } else {
-                    &self.doc.title
+                    &tab.doc.title
                 }
             ),
         );
-        title(self.ui.status, status);
+        title(self.ui.status, &tab.status);
+        SendMessageW(
+            self.ui.page,
+            WM_USER + 222,
+            0,
+            &tab.scroll as *const _ as isize,
+        );
         self.selected_link = None;
         self.navigation_controls();
     }
 
     unsafe fn navigation_controls(&self) {
         for (id, active) in [
-            (BACK, self.history.target(Navigation::Back).is_some()),
-            (FORWARD, self.history.target(Navigation::Forward).is_some()),
+            (
+                BACK,
+                self.tabs[self.active]
+                    .history
+                    .target(Navigation::Back)
+                    .is_some(),
+            ),
+            (
+                FORWARD,
+                self.tabs[self.active]
+                    .history
+                    .target(Navigation::Forward)
+                    .is_some(),
+            ),
             (GO, true),
             (RELOAD, true),
             (BRAND, true),
         ] {
-            EnableWindow(self.ui.buttons[id - 1], (!self.busy && active) as i32);
+            EnableWindow(
+                self.ui.buttons[id - 1],
+                (!self.tabs[self.active].busy && active) as i32,
+            );
         }
     }
 
     unsafe fn navigate(&mut self, action: Navigation, input: String) {
-        if self.busy {
+        self.navigate_at(self.active, action, input);
+    }
+    unsafe fn navigate_at(&mut self, index: usize, action: Navigation, input: String) {
+        let tab = &mut self.tabs[index];
+        let tab_id = tab.id;
+        if tab.busy {
             return;
         }
         if input.trim() == HOME {
-            self.history.commit(action, HOME.to_owned());
-            self.doc = home();
-            self.display("Начальная страница");
+            tab.history.commit(action, HOME.to_owned());
+            tab.doc = home();
+            tab.address_draft = HOME.to_owned();
+            tab.status = "Начальная страница".into();
+            tab.scroll = POINT::default();
+            tab.query.clear();
+            self.update_label(index, false);
+            if index == self.active {
+                self.display();
+            }
             return;
         }
         let url = match address(&input) {
@@ -531,54 +887,95 @@ impl Browser {
                 return;
             }
         };
-        self.busy = true;
-        self.navigation_controls();
-        title(
-            self.ui.status,
-            &format!("Загрузка · {}", url.host_str().unwrap_or_default()),
-        );
-        let (client, tx, window) = (
-            self.client.clone(),
-            self.sender.clone(),
-            self.ui.frame as usize,
-        );
-        std::thread::spawn(move || {
-            let now = Instant::now();
-            let original = url.to_string();
-            let result = network::fetch(&client, url);
-            if tx.send((action, original, now.elapsed(), result)).is_ok() {
-                PostMessageW(window as HWND, LOADED, 0, 0);
-            }
-        });
+        tab.address_draft = url.to_string();
+        tab.busy = true;
+        tab.status = format!("Загрузка · {}", url.host_str().unwrap_or_default());
+        if index == self.active {
+            title(self.ui.status, &tab.status);
+            self.navigation_controls();
+        }
+        self.pending.push_back((tab_id, action, url));
+        self.start_loads();
+    }
+    unsafe fn start_loads(&mut self) {
+        while self.in_flight < 3 {
+            let Some((tab_id, action, url)) = self.pending.pop_front() else {
+                break;
+            };
+            self.in_flight += 1;
+            let (client, tx, window) = (
+                self.client.clone(),
+                self.sender.clone(),
+                self.ui.frame as usize,
+            );
+            std::thread::spawn(move || {
+                let now = Instant::now();
+                let original = url.to_string();
+                let result = network::fetch(&client, url);
+                if tx
+                    .send((tab_id, action, original, now.elapsed(), result))
+                    .is_ok()
+                {
+                    PostMessageW(window as HWND, LOADED, 0, 0);
+                }
+            });
+        }
     }
 
-    unsafe fn loaded(&mut self, (action, original, elapsed, result): Load) {
-        self.busy = false;
+    unsafe fn loaded(&mut self, (id, action, original, elapsed, result): Load) {
+        self.in_flight -= 1;
+        self.start_loads();
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        tab.busy = false;
         let (dest, status) = match result {
             Ok(page) => {
-                self.doc = page.document;
-                if self.doc.text.is_empty() {
-                    self.doc.text = "На странице нет текста для чтения. Возможно, для её отображения нужен JavaScript.".into();
+                tab.doc = page.document;
+                if tab.doc.text.is_empty() {
+                    tab.doc.text = "На странице нет текста для чтения. Возможно, для её отображения нужен JavaScript.".into();
                 }
-                let note = if self.doc.truncated {
+                let note = if tab.doc.truncated {
                     " · Достигнут предел отображения"
                 } else {
                     ""
                 };
                 (
                     page.location.to_string(),
-                    format!("{} байт  ·  {} мс{note}", page.bytes, elapsed.as_millis()),
+                    format!(
+                        "{} байт  ·  {} мс{note}{}",
+                        page.bytes,
+                        elapsed.as_millis(),
+                        if tab.doc.has_scripts {
+                            "  ·  Только HTML, скрипты не выполняются"
+                        } else {
+                            ""
+                        }
+                    ),
                 )
             }
             Err(error) => {
-                self.doc = document::plain(&format!("Не удалось открыть страницу\n\n{error}"));
-                self.doc.title = "Ошибка загрузки".into();
+                tab.doc = document::plain(&format!("Не удалось открыть страницу\n\n{error}"));
+                tab.doc.title = "Ошибка загрузки".into();
                 (original, "Для повторной загрузки нажмите F5".into())
             }
         };
-        self.history.commit(action, dest);
-        self.display(&status);
-        SetFocus(self.ui.page);
+        tab.address_draft = dest.clone();
+        tab.history.commit(action, dest);
+        tab.status = status;
+        tab.scroll = POINT::default();
+        tab.query = tab
+            .doc
+            .search
+            .as_ref()
+            .map(|f| f.initial.clone())
+            .unwrap_or_default();
+        self.update_label(index, false);
+        if self.active == index {
+            self.display();
+            SetFocus(self.ui.page);
+        }
     }
 
     unsafe fn action(&mut self, id: usize) {
@@ -591,35 +988,81 @@ impl Browser {
                     FORWARD => Navigation::Forward,
                     _ => Navigation::Reload,
                 };
-                if let Some(url) = self.history.target(action) {
+                if let Some(url) = self.tabs[self.active].history.target(action) {
                     self.navigate(action, url.to_owned());
                 }
             }
-            MENU => self.ui.menu(self.points),
-            DARK | SMALLER | LARGER => {
-                if id == DARK {
-                    NIGHT.set(!NIGHT.get());
-                } else {
-                    self.points = (self.points + if id == SMALLER { -1 } else { 1 }).clamp(9, 24);
+            SEARCH => {
+                if let Some(f) = &self.tabs[self.active].doc.search {
+                    match f.submit(&value(self.ui.query)) {
+                        Ok(u) => self.navigate(Navigation::Visit, u.into()),
+                        Err(e) => title(self.ui.status, &e),
+                    }
                 }
+            }
+            NEW_TAB => {
+                self.create_tab(false);
+            }
+            CLOSE_TAB => self.close_tab(),
+            MENU => self.ui.menu(self.points),
+            DARK | PIRATE | LIGHT | SMALLER | LARGER | RESET => {
+                match id {
+                    DARK => THEME.set(Theme::Dark),
+                    PIRATE => THEME.set(Theme::Pirate),
+                    LIGHT => THEME.set(Theme::Light),
+                    RESET => self.points = 13,
+                    _ => {
+                        self.points =
+                            (self.points + if id == SMALLER { -1 } else { 1 }).clamp(9, 24)
+                    }
+                }
+                if matches!(id, DARK | PIRATE | LIGHT) {
+                    title(
+                        self.ui.buttons[0],
+                        if THEME.get() == Theme::Pirate {
+                            "☠"
+                        } else {
+                            "GG"
+                        },
+                    );
+                    for tab in &mut self.tabs {
+                        if tab.history.current() == HOME {
+                            tab.doc = home();
+                        }
+                    }
+                }
+                ShowWindow(
+                    self.ui.banner,
+                    if THEME.get() == Theme::Pirate
+                        && self.tabs[self.active].history.current() == HOME
+                    {
+                        SW_SHOW
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                self.ui.layout();
+                InvalidateRect(self.ui.tabs, null(), 1);
                 if save_preferences(self.points).is_err() {
                     title(self.ui.status, "Не удалось сохранить оформление");
                 }
                 reader::render(
                     self.ui.page,
-                    &self.doc,
+                    &self.tabs[self.active].doc,
                     Palette::current(),
                     self.points,
                     true,
                 );
                 self.selected_link = None;
                 InvalidateRect(self.ui.frame, null(), 1);
-                for hwnd in self
-                    .ui
-                    .buttons
-                    .into_iter()
-                    .chain([self.ui.status, self.ui.edit])
-                {
+                for hwnd in self.ui.buttons.into_iter().chain([
+                    self.ui.status,
+                    self.ui.edit,
+                    self.ui.plus,
+                    self.ui.close,
+                    self.ui.query,
+                    self.ui.submit,
+                ]) {
                     InvalidateRect(hwnd, null(), 1);
                 }
             }
@@ -628,10 +1071,7 @@ impl Browser {
     }
 
     unsafe fn open_link(&mut self, pos: i32) {
-        if let Some(url) = self.doc.spans.iter().find_map(|s| match &s.style {
-            Style::Link(u) if s.start <= pos && pos < s.end => Some(u.to_string()),
-            _ => None,
-        }) {
+        if let Some((url, ..)) = self.link_at(pos) {
             self.navigate(Navigation::Visit, url);
         }
     }
@@ -644,10 +1084,18 @@ impl Browser {
             0x41 if down(VK_CONTROL) && (focus == self.ui.edit || focus == self.ui.page) => {
                 reader::select(focus, 0, -1)
             }
+            0x54 if down(VK_CONTROL) => self.action(NEW_TAB),
+            0x57 if down(VK_CONTROL) => self.action(CLOSE_TAB),
+            0x30 | VK_NUMPAD0 if down(VK_CONTROL) => self.action(RESET),
+            VK_TAB if down(VK_CONTROL) => {
+                let n = self.tabs.len();
+                self.switch((self.active + if down(VK_SHIFT) { n - 1 } else { 1 }) % n);
+            }
+            VK_RETURN if focus == self.ui.query => self.action(SEARCH),
             0x4c if down(VK_CONTROL) => self.ui.address_focus(),
             VK_RETURN if focus == self.ui.edit => self.action(GO),
             VK_RETURN if focus == self.ui.page && self.selected_link.is_some() => {
-                self.open_link(self.doc.spans[self.selected_link.unwrap()].start);
+                self.open_link(self.tabs[self.active].doc.spans[self.selected_link.unwrap()].start);
             }
             VK_F5 => self.action(RELOAD),
             VK_LEFT if down(VK_MENU) => self.action(BACK),
@@ -658,7 +1106,7 @@ impl Browser {
             VK_TAB if focus == self.ui.page => {
                 let prev = self.selected_link;
                 let backwards = down(VK_SHIFT);
-                let mut links = self
+                let mut links = self.tabs[self.active]
                     .doc
                     .spans
                     .iter()
@@ -687,7 +1135,7 @@ impl Browser {
 pub fn run() {
     unsafe {
         let (dark, points) = preferences();
-        NIGHT.set(dark);
+        THEME.set(dark);
         let ui = match Controls::new() {
             Ok(ui) => ui,
             Err(e) => {
@@ -703,16 +1151,19 @@ pub fn run() {
         let (sender, rx) = mpsc::channel();
         let mut browser = Browser {
             ui,
-            doc: home(),
-            history: History::default(),
+            tabs: vec![Tab::new(0)],
+            active: 0,
+            next_id: 1,
+            pending: Default::default(),
+            in_flight: 0,
             client: network::agent(),
             sender,
-            busy: false,
             points,
             selected_link: None,
         };
         browser.ui.layout();
-        browser.display("Начальная страница");
+        browser.update_label(0, true);
+        browser.display();
         ShowWindow(browser.ui.frame, SW_SHOW);
         browser.ui.address_focus();
         if let Some(input) = std::env::args().nth(1) {
@@ -721,6 +1172,9 @@ pub fn run() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
+                SWITCH => browser.switch(msg.wParam),
+                CONTEXT => browser.context(msg.wParam as HWND, msg.lParam),
+                BACKGROUND => browser.link_in_tab(msg.wParam as i32),
                 ACTION => browser.action(msg.wParam),
                 LINK => browser.open_link(msg.wParam as i32),
                 LAYOUT => browser.ui.layout(),

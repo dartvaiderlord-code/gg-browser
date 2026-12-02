@@ -188,3 +188,72 @@ fn preformatted_text_image_labels_and_hidden_subtrees() {
     );
     assert_eq!(page.text, "Map\n\n  x\n    y");
 }
+
+#[test]
+fn scriptless_content_and_search_form() {
+    let base = address("https://example.org/home").unwrap();
+    let page = document::html(
+        r#"<script>noop()</script><noscript><p><b>HTML</b> <a href="/a">A</a><a href="/b">B</a></p></noscript>
+      <div hidden><div>hidden</div></div><i style="display: none">ignore</i><input hidden>
+      <form action="/search?old=1"><input name="lang" type="hidden" value="ru"><textarea name="q" aria-label="Запрос"></textarea></form>"#,
+        &base,
+    );
+    assert!(page.has_scripts);
+    assert_eq!(page.text, "HTML A B");
+    assert_eq!(page.spans[0].style, Style::Bold);
+    let search = page.search.unwrap();
+    assert_eq!(search.label, "Запрос");
+    assert_eq!(
+        search.submit("c++ & rust").unwrap().as_str(),
+        "https://example.org/search?lang=ru&q=c%2B%2B+%26+rust"
+    );
+    for bad in [
+        "<form method=post><input name=q>",
+        "<form><input name=q><input name=password type=password>",
+    ] {
+        assert!(document::html(bad, &base).search.is_none());
+    }
+}
+
+#[test]
+fn text_continues_after_style_budget() {
+    let html = format!("{}<p>Last paragraph</p>", "<b>x</b>".repeat(MAX_SPANS + 5));
+    let doc = document::html(&html, &address("example.org").unwrap());
+    assert!(doc.truncated);
+    assert!(doc.text.ends_with("Last paragraph"));
+    assert_eq!(doc.spans.len(), MAX_SPANS);
+}
+
+#[test]
+fn policy_checks_redirects_and_source_can_be_edited_locally() {
+    use gg_browser::network::fetch_source;
+    let start = serve(
+        "302 Found\r\nLocation: https://blocked.invalid/".into(),
+        vec![],
+    );
+    let mut calls = 0;
+    let err = fetch_source(&local_client(), start, |url, headers| {
+        calls += 1;
+        headers.remove("cookie");
+        if url.host_str() == Some("blocked.invalid") {
+            Err("blocked".into())
+        } else {
+            Ok(())
+        }
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err, "blocked");
+    assert_eq!(calls, 2);
+    let mut bytes = b"<meta charset=windows-1251><p>".to_vec();
+    bytes.extend([0xcc, 0xe8, 0xf0]);
+    let mut source = fetch_source(
+        &local_client(),
+        serve("200 OK\r\nContent-Type: text/html".into(), bytes),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(source.render().text, "Мир");
+    source.text = "<h1>Changed</h1>".into();
+    assert_eq!(source.render().text, "Changed");
+}

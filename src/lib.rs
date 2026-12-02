@@ -1,5 +1,6 @@
 //! Portable reading engine. Platform adapters present a Document and navigate its links.
 pub mod document;
+pub mod form;
 pub mod history;
 pub mod network;
 

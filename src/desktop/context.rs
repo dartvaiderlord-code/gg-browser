@@ -53,6 +53,12 @@ unsafe extern "system" fn callback(
     parent: usize,
 ) -> isize {
     match msg {
+        WM_COPY if GetDlgCtrlID(hwnd) == 8 => {
+            if !copy_selection(hwnd, parent as HWND) {
+                title(GetDlgItem(parent as HWND, 9), "Буфер обмена недоступен");
+            }
+            0
+        }
         WM_CONTEXTMENU => {
             PostMessageW(parent as HWND, CONTEXT, hwnd as usize, lp);
             0
@@ -73,6 +79,46 @@ unsafe extern "system" fn callback(
         }
         _ => DefSubclassProc(hwnd, msg, wp, lp),
     }
+}
+
+// Write plain UTF-16 to the clipboard directly. Rich Edit's default copy can
+// depend on an OLE clipboard host, whereas all editable fields accept CF_UNICODETEXT.
+unsafe fn copy_selection(page: HWND, owner: HWND) -> bool {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let mut start = 0u32;
+    let mut end = 0u32;
+    SendMessageW(
+        page,
+        EM_GETSEL,
+        &mut start as *mut _ as usize,
+        &mut end as *mut _ as isize,
+    );
+    if end <= start {
+        return true;
+    }
+    // Reserve space for CRLF expansion as well as the terminating NUL.
+    let size = ((end - start) as usize * 2 + 1) * size_of::<u16>();
+    let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
+    if mem.is_null() {
+        return false;
+    }
+    let ptr = GlobalLock(mem);
+    if ptr.is_null() {
+        GlobalFree(mem);
+        return false;
+    }
+    let length = SendMessageW(page, WM_USER + 62, 0, ptr as isize); // EM_GETSELTEXT
+    GlobalUnlock(mem);
+    if length <= 0 || OpenClipboard(owner) == 0 {
+        GlobalFree(mem);
+        return false;
+    }
+    let transferred = EmptyClipboard() != 0 && !SetClipboardData(13, mem).is_null();
+    CloseClipboard();
+    if !transferred {
+        GlobalFree(mem);
+    }
+    transferred
 }
 
 impl Browser {

@@ -1092,6 +1092,9 @@ impl Browser {
                 self.switch((self.active + if down(VK_SHIFT) { n - 1 } else { 1 }) % n);
             }
             VK_RETURN if focus == self.ui.query => self.action(SEARCH),
+            0x43 if down(VK_CONTROL) && focus == self.ui.page => {
+                SendMessageW(focus, WM_COPY, 0, 0);
+            }
             0x4c if down(VK_CONTROL) => self.ui.address_focus(),
             VK_RETURN if focus == self.ui.edit => self.action(GO),
             VK_RETURN if focus == self.ui.page && self.selected_link.is_some() => {

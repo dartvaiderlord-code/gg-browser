@@ -141,6 +141,10 @@ fn desktop_navigation() {
         assert_eq!(text(edit), location);
         let query = GetDlgItem(window, 20);
         assert_ne!(IsWindowVisible(query), 0);
+        SendMessageW(page, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, 7);
+        SendMessageW(page, WM_COPY, 0, 0);
+        SendMessageW(query, WM_PASTE, 0, 0);
+        assert_eq!(text(query), "Article");
         SendMessageW(query, WM_SETTEXT, 0, w!("rust tabs") as LPARAM);
         SendMessageW(GetDlgItem(window, 16), BM_CLICK, 0, 0);
         wait_for(|| text(window).starts_with("Начальная страница").then_some(()));

@@ -55,6 +55,7 @@ pub const CONTEXT: u32 = WM_APP + 7;
 pub const TABS_ID: usize = 19;
 pub const JS_RESULT: u32 = WM_APP + 8;
 pub const BANNER: usize = 21;
+const HOME_LABEL: usize = 25;
 pub const QUERY_ID: usize = 20;
 pub const ACTION: u32 = WM_APP + 1;
 pub const LINK: u32 = WM_APP + 2;
@@ -354,7 +355,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wp as HDC;
             let p = Palette::current();
-            let bg = if msg == WM_CTLCOLOREDIT {
+            let bg = if msg == WM_CTLCOLOREDIT || GetDlgCtrlID(lp as HWND) == HOME_LABEL as i32 {
                 p.paper
             } else {
                 p.rail
@@ -397,6 +398,7 @@ pub struct Controls {
     pub frame: HWND,
     pub mode: Mode,
     pub mode_button: HWND,
+    home_label: HWND,
     pub edit: HWND,
     pub page: HWND,
     pub status: HWND,
@@ -474,12 +476,7 @@ impl Controls {
         let tabs = child(
             WC_TABCONTROLW,
             "",
-            WS_TABSTOP
-                | TCS_SINGLELINE
-                | TCS_OWNERDRAWFIXED
-                | TCS_FIXEDWIDTH
-                | TCS_BUTTONS
-                | TCS_FLATBUTTONS,
+            WS_TABSTOP | TCS_SINGLELINE | TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH,
             TABS_ID,
         );
         let plus = child(w!("BUTTON"), "+", WS_TABSTOP | BS_OWNERDRAW as u32, NEW_TAB);
@@ -495,6 +492,16 @@ impl Controls {
             WS_TABSTOP | BS_OWNERDRAW as u32,
             MODE_MENU,
         );
+        let home_label = if mode == Mode::Web {
+            let label = child(w!("STATIC"), "Адрес сайта", 0, HOME_LABEL);
+            if label.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            ShowWindow(label, SW_HIDE);
+            label
+        } else {
+            null_mut()
+        };
         let banner = child(
             w!("STATIC"),
             "Пиратский трактир — Каюта капитана",
@@ -589,6 +596,9 @@ impl Controls {
         {
             SendMessageW(h, WM_SETFONT, font as usize, 0);
         }
+        if !home_label.is_null() {
+            SendMessageW(home_label, WM_SETFONT, font as usize, 0);
+        }
         SendMessageW(edit, EM_SETLIMITTEXT, crate::MAX_URL, 0);
         SendMessageW(edit, EM_SETCUEBANNER, 1, w!("Введите адрес сайта") as isize);
         SendMessageW(edit, EM_SETMARGINS, 3, 8 | (8 << 16));
@@ -603,6 +613,7 @@ impl Controls {
             frame,
             mode,
             mode_button,
+            home_label,
             banner,
             tabs,
             plus,
@@ -635,7 +646,7 @@ impl Controls {
         place(self.buttons[5], w - s(58), s(46), s(48), s(34));
         let tab_width = s(145);
         let count = SendMessageW(self.tabs, TCM_GETITEMCOUNT, 0, 0) as i32;
-        let width = (count.saturating_mul(tab_width) + s(6)).min(w - s(210));
+        let width = (count.saturating_mul(tab_width + s(5)) + s(16)).min(w - s(210));
         SendMessageW(
             self.tabs,
             TCM_SETITEMSIZE,
@@ -648,6 +659,9 @@ impl Controls {
         place(self.mode_button, w - s(102), s(7), s(90), s(28));
         let search = GetWindowLongW(self.query, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         let hero = GetWindowLongW(self.banner, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        if !self.home_label.is_null() {
+            ShowWindow(self.home_label, if search { SW_SHOW } else { SW_HIDE });
+        }
         let top = if hero {
             let m = ((w - s(890)) / 2).max(s(16));
             place(self.banner, m, s(90), w - 2 * m, s(96));
@@ -660,11 +674,13 @@ impl Controls {
         if self.mode == Mode::Web && search {
             let width = (w - s(72)).min(s(620));
             let x = (w - width) / 2;
-            let y = (h / 2 - s(72)).max(s(90));
+            let y = (h / 2 - s(86)).max(s(90));
             if hero {
                 place(self.banner, x, y, width, s(96));
             }
             let input_y = if hero { y + s(111) } else { y + s(40) };
+            place(self.home_label, x, input_y, width, s(21));
+            let input_y = input_y + s(24);
             place(self.query, x, input_y, width - s(94), s(32));
             place(self.submit, x + width - s(84), input_y, s(84), s(32));
         } else if search {

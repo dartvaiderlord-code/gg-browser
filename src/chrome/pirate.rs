@@ -45,7 +45,7 @@ pub(super) unsafe fn banner(item: &DRAWITEMSTRUCT) {
     let saved = SaveDC(dc);
     let r = item.rcItem;
     let unit = |n: i32| n * (r.bottom - r.top) / 96;
-    FillRect(dc, &r, brush(dc, Palette::current().rail));
+    FillRect(dc, &r, brush(dc, Palette::current().paper));
     SelectObject(dc, GetStockObject(DC_PEN));
     SetDCPenColor(dc, rgb(119, 84, 43));
     SelectObject(dc, brush(dc, rgb(49, 37, 27)));

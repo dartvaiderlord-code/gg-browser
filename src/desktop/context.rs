@@ -128,7 +128,7 @@ impl Browser {
             .spans
             .iter()
             .find_map(|s| match &s.style {
-                Style::Link(url) if pos >= s.start && pos < s.end => {
+                Style::Link(url) | Style::Action(_, Some(url)) if pos >= s.start && pos < s.end => {
                     Some((url.to_string(), s.start, s.end))
                 }
                 _ => None,

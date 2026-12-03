@@ -12,6 +12,7 @@ pub enum Style {
     Bold,
     Italic,
     Link(Url),
+    Action(usize, Option<Url>),
 }
 
 #[derive(Debug)]
@@ -186,6 +187,12 @@ fn void_element(tag: &[u8]) -> bool {
 }
 
 pub fn html(text: &str, location: &Url) -> Document {
+    parse_html(text, location, false)
+}
+pub(crate) fn scripted_html(text: &str, location: &Url) -> Document {
+    parse_html(text, location, true)
+}
+fn parse_html(text: &str, location: &Url, scripted: bool) -> Document {
     let mut emitter = DefaultEmitter::<()>::default();
     emitter.naively_switch_states(true);
     let mut w = Writer::default();
@@ -196,6 +203,7 @@ pub fn html(text: &str, location: &Url) -> Document {
     let mut hidden_depth = 0;
     let mut preformatted = false;
     let mut link = None;
+    let mut actions = Vec::new();
     let mut header = None;
 
     let mut bold = Inline::default();
@@ -207,7 +215,10 @@ pub fn html(text: &str, location: &Url) -> Document {
         match token {
             Token::StartTag(tag) if hidden.is_none() => {
                 let name = tag.name.as_slice();
-                if name == b"script" {
+                if name == b"script"
+                    || tag.attributes.contains_key(&b"onclick"[..])
+                    || (name == b"body" && tag.attributes.contains_key(&b"onload"[..]))
+                {
                     w.doc.has_scripts = true;
                 }
                 let control = matches!(name, b"input" | b"textarea") && form.is_some();
@@ -217,6 +228,26 @@ pub fn html(text: &str, location: &Url) -> Document {
                         hidden = Some(tag.name);
                     }
                     continue;
+                }
+                if scripted
+                    && !void_element(name)
+                    && let Ok(index) = crate::form::attr(&tag, b"data-gg-click").parse::<usize>()
+                {
+                    w.flush_space();
+                    let url = if name == b"a" && tag.attributes.contains_key(&b"href"[..]) {
+                        base.as_ref()
+                            .unwrap_or(location)
+                            .join(crate::form::attr(&tag, b"href"))
+                            .ok()
+                            .and_then(|u| web_url(u).ok())
+                    } else {
+                        None
+                    };
+                    actions.push((tag.name.clone(), w.units, Style::Action(index, url), 0usize));
+                } else if let Some((active, _, _, depth)) = actions.last_mut()
+                    && active.as_slice() == name
+                {
+                    *depth += 1;
                 }
                 match name {
                     b"svg" if tag.self_closing => {}
@@ -259,7 +290,9 @@ pub fn html(text: &str, location: &Url) -> Document {
                                 w.pending_space = true;
                             }
                             w.flush_space();
-                            link = target.map(|url| (w.units, Style::Link(url)));
+                            if !scripted || !tag.attributes.contains_key(&b"data-gg-click"[..]) {
+                                link = target.map(|url| (w.units, Style::Link(url)));
+                            }
                         }
                     }
                     _ if in_head => {}
@@ -313,6 +346,16 @@ pub fn html(text: &str, location: &Url) -> Document {
                         }
                     }
                     continue;
+                }
+                if let Some((active, _, _, depth)) = actions.last_mut()
+                    && active.as_slice() == name
+                {
+                    if *depth == 0 {
+                        let (_, start, style, _) = actions.pop().unwrap();
+                        w.finish_span(Some((start, style)));
+                    } else {
+                        *depth -= 1;
+                    }
                 }
                 match name {
                     b"head" => in_head = false,

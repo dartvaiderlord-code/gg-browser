@@ -87,7 +87,7 @@ fn desktop_navigation() {
                 }
             }
             let html = format!(
-                "<title>{expected}</title><h1>Article</h1><p>Read <a href='/second'>next</a></p><form action='/search'><input name='q' type='search'></form>"
+                "<title>{expected}</title><h1>Article</h1><p>Read <a href='/second'>next</a></p><span id='js'>Pending</span><button onclick=\"document.getElementById('js').textContent='Clicked'\">Count</button><script>setTimeout(()=>document.getElementById('js').textContent='Timer ran', 60)</script><form action='/search'><input name='q' type='search'></form>"
             );
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).unwrap();
         }
@@ -128,6 +128,11 @@ fn desktop_navigation() {
         SendMessageW(GetDlgItem(window, 5), BM_CLICK, 0, 0);
         wait_for(|| text(window).starts_with("/first").then_some(()));
         assert!(text(page).contains("Read next"));
+        wait_for(|| text(page).contains("Timer ran").then_some(()));
+        PostMessageW(page, WM_KEYDOWN, VK_TAB as usize, 0);
+        PostMessageW(page, WM_KEYDOWN, VK_TAB as usize, 0);
+        PostMessageW(page, WM_KEYDOWN, VK_RETURN as usize, 0);
+        wait_for(|| text(page).contains("Clicked").then_some(()));
         eprintln!(
             "Process working set: home {} KiB, article {} KiB",
             home_bytes / 1024,

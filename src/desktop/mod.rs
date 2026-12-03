@@ -49,6 +49,7 @@ const SWITCH: u32 = WM_APP + 5;
 const BACKGROUND: u32 = WM_APP + 6;
 const CONTEXT: u32 = WM_APP + 7;
 const TABS_ID: usize = 19;
+const JS_RESULT: u32 = WM_APP + 8;
 const BANNER: usize = 21;
 const QUERY_ID: usize = 20;
 const ACTION: u32 = WM_APP + 1;
@@ -673,7 +674,17 @@ type Load = (
     std::time::Duration,
     Result<network::Page, String>,
 );
+type ScriptResult = (
+    usize,
+    u64,
+    Option<String>,
+    gg_browser::javascript::Session,
+    Result<gg_browser::javascript::Snapshot, String>,
+);
 struct Tab {
+    session: Option<gg_browser::javascript::Session>,
+    script_busy: bool,
+    generation: u64,
     id: usize,
     doc: Document,
     history: History,
@@ -687,6 +698,9 @@ impl Tab {
     fn new(id: usize) -> Self {
         Self {
             id,
+            session: None,
+            script_busy: false,
+            generation: 0,
             doc: home(),
             history: History::default(),
             busy: false,
@@ -696,6 +710,12 @@ impl Tab {
             scroll: POINT::default(),
         }
     }
+    fn discard_scripts(&mut self) {
+        self.session = None;
+        self.script_busy = false;
+        self.generation += 1;
+    }
+
     fn label(&self) -> &str {
         if self.doc.title.is_empty() {
             self.history.current()
@@ -713,6 +733,7 @@ struct Browser {
     in_flight: usize,
     client: ureq::Agent,
     sender: mpsc::Sender<Load>,
+    scripts: mpsc::Sender<ScriptResult>,
     points: i32,
     selected_link: Option<usize>,
 }
@@ -769,6 +790,7 @@ impl Browser {
             self.create_tab(true);
         }
         let closed = self.tabs.remove(self.active);
+        KillTimer(self.ui.frame, closed.id + 1);
         self.pending.retain(|(id, _, _)| *id != closed.id);
         SendMessageW(self.ui.tabs, TCM_DELETEITEM, self.active, 0);
         self.active = self.active.min(self.tabs.len() - 1);
@@ -867,7 +889,9 @@ impl Browser {
             return;
         }
         if input.trim() == HOME {
+            KillTimer(self.ui.frame, tab.id + 1);
             tab.history.commit(action, HOME.to_owned());
+            tab.discard_scripts();
             tab.doc = home();
             tab.address_draft = HOME.to_owned();
             tab.status = "Начальная страница".into();
@@ -887,7 +911,9 @@ impl Browser {
                 return;
             }
         };
+        KillTimer(self.ui.frame, tab.id + 1);
         tab.address_draft = url.to_string();
+        tab.discard_scripts();
         tab.busy = true;
         tab.status = format!("Загрузка · {}", url.host_str().unwrap_or_default());
         if index == self.active {
@@ -932,9 +958,11 @@ impl Browser {
         tab.busy = false;
         let (dest, status) = match result {
             Ok(page) => {
+                tab.session = page.session;
+                Self::schedule_timer(self.ui.frame, tab);
                 tab.doc = page.document;
                 if tab.doc.text.is_empty() {
-                    tab.doc.text = "На странице нет текста для чтения. Возможно, для её отображения нужен JavaScript.".into();
+                    tab.doc.text = "На странице нет текста для чтения. Сайт может использовать неподдерживаемые возможности движка.".into();
                 }
                 let note = if tab.doc.truncated {
                     " · Достигнут предел отображения"
@@ -947,10 +975,10 @@ impl Browser {
                         "{} байт  ·  {} мс{note}{}",
                         page.bytes,
                         elapsed.as_millis(),
-                        if tab.doc.has_scripts {
-                            "  ·  Только HTML, скрипты не выполняются"
+                        if page.scripts.is_empty() {
+                            String::new()
                         } else {
-                            ""
+                            format!("  ·  {}", page.scripts)
                         }
                     ),
                 )
@@ -1027,6 +1055,7 @@ impl Browser {
                     );
                     for tab in &mut self.tabs {
                         if tab.history.current() == HOME {
+                            tab.discard_scripts();
                             tab.doc = home();
                         }
                     }
@@ -1071,8 +1100,103 @@ impl Browser {
     }
 
     unsafe fn open_link(&mut self, pos: i32) {
+        let tab = &mut self.tabs[self.active];
+        if tab.busy || tab.script_busy {
+            return;
+        }
+        if let Some((key, target)) = tab.doc.spans.iter().find_map(|s| match &s.style {
+            Style::Action(key, url) if s.start <= pos && pos < s.end => {
+                Some((*key, url.as_ref().map(ToString::to_string)))
+            }
+            _ => None,
+        }) && tab.session.is_some()
+        {
+            self.script_event(self.active, Some(key), target);
+            return;
+        }
         if let Some((url, ..)) = self.link_at(pos) {
             self.navigate(Navigation::Visit, url);
+        }
+    }
+
+    unsafe fn schedule_timer(frame: HWND, tab: &Tab) {
+        if let Some(ms) = tab.session.as_ref().and_then(|s| s.next_ms) {
+            SetTimer(
+                frame,
+                tab.id + 1,
+                ms.clamp(32, i32::MAX as u64) as u32,
+                None,
+            );
+        }
+    }
+
+    unsafe fn script_event(&mut self, index: usize, key: Option<usize>, target: Option<String>) {
+        let tab = &mut self.tabs[index];
+        KillTimer(self.ui.frame, tab.id + 1);
+        if let Some(mut session) = tab.session.take() {
+            let tx = self.scripts.clone();
+            let frame = self.ui.frame as usize;
+            let id = tab.id;
+            tab.script_busy = true;
+            let generation = tab.generation;
+            std::thread::spawn(move || {
+                let result = match key {
+                    Some(key) => session.click(key),
+                    None => session.tick(),
+                };
+                if tx.send((id, generation, target, session, result)).is_ok() {
+                    PostMessageW(frame as HWND, JS_RESULT, 0, 0);
+                }
+            });
+        }
+    }
+
+    unsafe fn scripted(&mut self, (id, generation, target, session, result): ScriptResult) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if generation != tab.generation {
+            return;
+        }
+        tab.script_busy = false;
+        match result {
+            Ok(snapshot) => {
+                if snapshot.follow
+                    && let Some(url) = target
+                {
+                    self.navigate_at(index, Navigation::Visit, url);
+                    return;
+                }
+                let Ok(location) = address(tab.history.current()) else {
+                    return;
+                };
+                tab.session = snapshot.live.then_some(session);
+                Self::schedule_timer(self.ui.frame, tab);
+                tab.status = snapshot.status();
+                if !snapshot.changed {
+                    if index == self.active {
+                        title(self.ui.status, &tab.status);
+                    }
+                    return;
+                }
+                if index == self.active {
+                    tab.address_draft = value(self.ui.edit);
+                    tab.query = value(self.ui.query);
+                    SendMessageW(
+                        self.ui.page,
+                        WM_USER + 221,
+                        0,
+                        &mut tab.scroll as *mut _ as isize,
+                    );
+                }
+                tab.doc = snapshot.document(&location);
+            }
+            Err(e) => tab.status = format!("JS: {e}"),
+        }
+        self.update_label(index, false);
+        if index == self.active {
+            self.display();
         }
     }
 
@@ -1114,7 +1238,7 @@ impl Browser {
                     .spans
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| matches!(s.style, Style::Link(_)));
+                    .filter(|(_, s)| matches!(s.style, Style::Link(_) | Style::Action(..)));
                 let next = if backwards {
                     links.rfind(|(i, _)| prev.is_none_or(|p| *i < p))
                 } else {
@@ -1152,6 +1276,7 @@ pub fn run() {
             }
         };
         let (sender, rx) = mpsc::channel();
+        let (scripts, script_rx) = mpsc::channel();
         let mut browser = Browser {
             ui,
             tabs: vec![Tab::new(0)],
@@ -1161,6 +1286,7 @@ pub fn run() {
             in_flight: 0,
             client: network::agent(),
             sender,
+            scripts,
             points,
             selected_link: None,
         };
@@ -1181,6 +1307,18 @@ pub fn run() {
                 ACTION => browser.action(msg.wParam),
                 LINK => browser.open_link(msg.wParam as i32),
                 LAYOUT => browser.ui.layout(),
+                WM_TIMER if msg.hwnd == browser.ui.frame => {
+                    if let Some(index) = browser.tabs.iter().position(|tab| {
+                        tab.id + 1 == msg.wParam && !tab.busy && tab.session.is_some()
+                    }) {
+                        browser.script_event(index, None, None);
+                    }
+                }
+                JS_RESULT => {
+                    if let Ok(result) = script_rx.try_recv() {
+                        browser.scripted(result);
+                    }
+                }
                 LOADED => {
                     if let Ok(result) = rx.try_recv() {
                         browser.loaded(result);

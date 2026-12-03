@@ -112,7 +112,7 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
     fmt.color = p.link;
     fmt.effects = 0x24;
     for span in &doc.spans {
-        if matches!(span.style, Style::Link(_)) {
+        if matches!(span.style, Style::Link(_) | Style::Action(..)) {
             select(hwnd, span.start, span.end);
             SendMessageW(hwnd, WM_USER + 68, 1, &fmt as *const _ as isize);
         }

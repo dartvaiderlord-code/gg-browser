@@ -23,12 +23,14 @@ pub fn agent() -> Agent {
         .timeout_global(Some(Duration::from_secs(15)))
         .max_idle_connections(2)
         .max_redirects(5)
-        .user_agent("GG-Browser/0.2")
+        .user_agent("GG-Browser/0.3")
         .build()
         .into()
 }
 
 pub struct Page {
+    pub scripts: String,
+    pub session: Option<crate::javascript::Session>,
     pub location: Url,
     pub document: Document,
     pub bytes: usize,
@@ -37,16 +39,37 @@ pub struct Page {
 pub fn fetch(client: &Agent, url: Url) -> Result<Page, String> {
     let source = fetch_source(client, url, |_, _| Ok(()))?;
     let bytes = source.bytes;
-    let document = source.render();
+    let mut document = source.render();
+    let mut session = None;
+    let mut scripts = String::new();
+    if source.is_html && document.has_scripts {
+        if source.csp {
+            scripts = "JS заблокирован политикой страницы".into();
+        } else {
+            match crate::javascript::Session::start(&source) {
+                Ok((worker, snapshot)) => {
+                    if snapshot.executed > 0 || snapshot.live {
+                        document = snapshot.document(&source.location);
+                    }
+                    scripts = snapshot.status();
+                    session = worker;
+                }
+                Err(e) => scripts = format!("JS: {e}"),
+            }
+        }
+    }
     Ok(Page {
         location: source.location,
-        bytes,
         document,
+        bytes,
+        session,
+        scripts,
     })
 }
 
 /// Decoded source is available to a future editor; normal navigation drops it after layout.
 pub struct Source {
+    pub csp: bool,
     pub location: Url,
     pub text: String,
     pub is_html: bool,
@@ -69,18 +92,90 @@ pub fn fetch_source(
     url: Url,
     mut policy: impl FnMut(&Url, &mut ureq::http::HeaderMap) -> Result<(), String>,
 ) -> Result<Source, String> {
+    load_resource(client, url, false, &mut policy)
+}
+
+pub(crate) fn load_resource(
+    client: &Agent,
+    url: Url,
+    script: bool,
+    mut policy: impl FnMut(&Url, &mut ureq::http::HeaderMap) -> Result<(), String>,
+) -> Result<Source, String> {
+    let accept = if script {
+        "text/javascript, application/javascript"
+    } else {
+        "text/html, text/plain"
+    };
+    let (location, mut response) = get(client, url, accept, &mut policy)?;
+    if response.status().as_u16() >= 400 {
+        return Err(format!("Ошибка HTTP {}", response.status()));
+    }
+    let csp = response.headers().contains_key("content-security-policy");
+    let body = response.body_mut();
+    let mime = body.mime_type().unwrap_or("text/html");
+    let is_html = mime.eq_ignore_ascii_case("text/html")
+        || mime.eq_ignore_ascii_case("application/xhtml+xml");
+    let allowed = if script {
+        crate::javascript::javascript_mime(mime)
+    } else {
+        is_html || mime.eq_ignore_ascii_case("text/plain")
+    };
+    if !allowed {
+        return Err(format!("Тип документа {mime} пока не поддерживается"));
+    }
+    let encoding = body
+        .charset()
+        .and_then(|s| Encoding::for_label(s.trim_matches('"').as_bytes()));
+    let bytes = body
+        .with_config()
+        .limit(MAX_BODY)
+        .read_to_vec()
+        .map_err(|e| format!("Ошибка чтения (предел 2 МиБ): {e}"))?;
+    let encoding = encoding
+        .or_else(|| is_html.then(|| meta_encoding(&bytes)).flatten())
+        .unwrap_or(UTF_8);
+    let (decoded, _, _) = encoding.decode(&bytes);
+    Ok(Source {
+        csp,
+        location,
+        text: decoded.into_owned(),
+        is_html,
+        bytes: bytes.len(),
+    })
+}
+
+fn meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+    use html5gum::{Token, Tokenizer};
+    for token in Tokenizer::new(&bytes[..bytes.len().min(1024)]).flatten() {
+        if let Token::StartTag(tag) = token
+            && tag.name == b"meta"
+            && let Some(enc) = Encoding::for_label(crate::form::attr(&tag, b"charset").as_bytes())
+        {
+            return Some(enc);
+        }
+    }
+    None
+}
+
+pub(crate) fn get(
+    client: &Agent,
+    url: Url,
+    accept: &str,
+    mut policy: impl FnMut(&Url, &mut ureq::http::HeaderMap) -> Result<(), String>,
+) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
     let mut location = web_url(url)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut redirects = 0;
-    let mut response = loop {
+    let response = loop {
         let remaining = deadline
             .checked_duration_since(std::time::Instant::now())
             .ok_or("Время запроса истекло")?;
         let mut req = client
             .get(location.as_str())
-            .header("Accept", "text/html, text/plain")
+            .header("Accept", accept)
             .config()
             .timeout_global(Some(remaining))
+            .http_status_as_error(false)
             .max_redirects(0)
             .build();
         policy(&location, req.headers_mut().ok_or("Некорректный запрос")?)?;
@@ -103,42 +198,5 @@ pub fn fetch_source(
         )?;
         redirects += 1;
     };
-    let body = response.body_mut();
-    let mime = body.mime_type().unwrap_or("text/html");
-    let is_html = mime.eq_ignore_ascii_case("text/html")
-        || mime.eq_ignore_ascii_case("application/xhtml+xml");
-    if !is_html && !mime.eq_ignore_ascii_case("text/plain") {
-        return Err(format!("Тип документа {mime} пока не поддерживается"));
-    }
-    let encoding = body
-        .charset()
-        .and_then(|s| Encoding::for_label(s.trim_matches('"').as_bytes()));
-    let bytes = body
-        .with_config()
-        .limit(MAX_BODY)
-        .read_to_vec()
-        .map_err(|e| format!("Ошибка чтения (предел 2 МиБ): {e}"))?;
-    let encoding = encoding
-        .or_else(|| is_html.then(|| meta_encoding(&bytes)).flatten())
-        .unwrap_or(UTF_8);
-    let (decoded, _, _) = encoding.decode(&bytes);
-    Ok(Source {
-        location,
-        text: decoded.into_owned(),
-        is_html,
-        bytes: bytes.len(),
-    })
-}
-
-fn meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
-    use html5gum::{Token, Tokenizer};
-    for token in Tokenizer::new(&bytes[..bytes.len().min(1024)]).flatten() {
-        if let Token::StartTag(tag) = token
-            && tag.name == b"meta"
-            && let Some(enc) = Encoding::for_label(crate::form::attr(&tag, b"charset").as_bytes())
-        {
-            return Some(enc);
-        }
-    }
-    None
+    Ok((location, response))
 }

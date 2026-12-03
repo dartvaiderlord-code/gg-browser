@@ -2,6 +2,7 @@
 pub mod document;
 pub mod form;
 pub mod history;
+pub mod javascript;
 pub mod network;
 
 use url::Url;

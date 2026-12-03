@@ -44,51 +44,50 @@ pub(super) unsafe fn banner(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let saved = SaveDC(dc);
     let r = item.rcItem;
-    let unit = |n: i32| n * (r.bottom - r.top) / 96;
-    FillRect(dc, &r, brush(dc, Palette::current().paper));
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCPenColor(dc, rgb(119, 84, 43));
-    SelectObject(dc, brush(dc, rgb(49, 37, 27)));
-    RoundRect(dc, 0, 0, r.right, r.bottom, unit(24), unit(24));
-    flag(dc, r.right - unit(86), unit(17), unit(65));
-    SetBkMode(dc, TRANSPARENT as i32);
-    for (line, y, font_height, weight, color) in [
-        ("ПИРАТСКИЙ ТРАКТИР", 18, 13, 400, rgb(229, 179, 93)),
-        ("Каюта капитана", 42, 28, 700, rgb(249, 225, 184)),
-    ] {
-        let font = CreateFontW(
-            -unit(font_height),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            w!("Segoe UI"),
-        );
-        let old = SelectObject(dc, font);
-        SetTextColor(dc, color);
-        let mut area = RECT {
-            left: unit(21),
-            top: unit(y),
-            right: r.right - unit(90),
-            bottom: r.bottom,
-        };
-        DrawTextW(
-            dc,
-            wide(line).as_ptr(),
-            -1,
-            &mut area,
-            DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(dc, old);
-        DeleteObject(font);
+    let p = Palette::current();
+    let scale = GetDpiForWindow(item.hwndItem).max(96) as i32;
+    let px = |n: i32| n * scale / 96;
+    FillRect(dc, &r, brush(dc, p.paper));
+    let pirate = THEME.get() == Theme::Pirate;
+    let size = px(32);
+    if pirate {
+        flag(dc, r.left + px(3), (r.bottom - size) / 2, size);
     }
+    let font = CreateFontW(
+        -px(34),
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        w!("Segoe UI"),
+    );
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, p.ink);
+    let mut area = RECT {
+        left: if pirate { px(53) } else { 0 },
+        ..r
+    };
+    let label = if pirate {
+        "Каюта капитана"
+    } else {
+        "Новая вкладка"
+    };
+    DrawTextW(
+        dc,
+        wide(label).as_ptr(),
+        -1,
+        &mut area,
+        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
     RestoreDC(dc, saved);
+    DeleteObject(font);
 }

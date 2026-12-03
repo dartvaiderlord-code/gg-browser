@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 mod mode;
 mod pirate;
+mod tabs;
 pub use mode::*;
 use std::{
     cell::Cell,
@@ -74,6 +75,8 @@ pub struct Palette {
     pub rail: u32,
     pub paper: u32,
     pub ink: u32,
+    pub field: u32,
+    pub line: u32,
     pub muted: u32,
     pub accent: u32,
     pub link: u32,
@@ -89,10 +92,12 @@ impl Palette {
     pub fn current() -> Self {
         if THEME.get() == Theme::Pirate {
             Self {
-                rail: rgb(36, 29, 23),
-                paper: rgb(25, 21, 18),
-                ink: rgb(247, 225, 192),
-                muted: rgb(208, 188, 155),
+                rail: rgb(36, 32, 29),
+                paper: rgb(25, 23, 21),
+                ink: rgb(243, 235, 222),
+                field: rgb(48, 43, 38),
+                line: rgb(79, 69, 58),
+                muted: rgb(184, 171, 153),
                 accent: rgb(231, 181, 93),
                 link: rgb(62, 40, 14),
             }
@@ -101,6 +106,8 @@ impl Palette {
                 rail: rgb(31, 38, 39),
                 paper: rgb(22, 28, 29),
                 ink: rgb(229, 236, 229),
+                field: rgb(47, 55, 56),
+                line: rgb(73, 85, 85),
                 muted: rgb(153, 172, 168),
                 accent: rgb(155, 223, 180),
                 link: rgb(13, 58, 49),
@@ -110,6 +117,8 @@ impl Palette {
                 rail: rgb(232, 237, 231),
                 paper: rgb(252, 253, 248),
                 ink: rgb(29, 48, 44),
+                field: rgb(247, 249, 245),
+                line: rgb(192, 204, 193),
                 muted: rgb(85, 105, 95),
                 accent: rgb(174, 229, 190),
                 link: rgb(15, 103, 76),
@@ -179,52 +188,17 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         pirate::banner(item);
         return;
     }
-    if id == TABS_ID {
-        let mut buf = [0u16; 96];
-        let mut tab = TCITEMW {
-            mask: TCIF_TEXT,
-            pszText: buf.as_mut_ptr(),
-            cchTextMax: buf.len() as i32,
-            ..Default::default()
-        };
-        SendMessageW(
-            item.hwndItem,
-            TCM_GETITEMW,
-            item.itemID as usize,
-            &mut tab as *mut _ as isize,
-        );
-        let selected = SendMessageW(item.hwndItem, TCM_GETCURSEL, 0, 0) == item.itemID as isize;
-        let mut r = item.rcItem;
-        FillRect(dc, &r, brush(dc, if selected { p.paper } else { p.rail }));
-        let saved = SaveDC(dc);
-        SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, if selected { p.ink } else { p.muted });
-        InflateRect(&mut r, -6, 0);
-        DrawTextW(
-            dc,
-            buf.as_ptr(),
-            -1,
-            &mut r,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        if selected {
-            r.top = r.bottom - 2;
-            FillRect(dc, &r, brush(dc, p.accent));
-        }
-        RestoreDC(dc, saved);
-        return;
-    }
-
-    let brand = id == BRAND || id == SEARCH;
-    let bg = if brand {
+    let home = is_web_home(GetParent(item.hwndItem));
+    let primary = id == GO && home || id == SEARCH;
+    let base = if home && id == GO { p.field } else { p.rail };
+    let bg = if primary {
         p.accent
-    } else if id == MODE_MENU || item.itemState & ODS_SELECTED != 0 {
-        p.paper
+    } else if item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0 || id == MODE_MENU {
+        p.field
     } else {
-        p.rail
+        base
     };
-    FillRect(dc, &item.rcItem, brush(dc, p.rail));
+    FillRect(dc, &item.rcItem, brush(dc, base));
     let saved = SaveDC(dc);
     SelectObject(dc, brush(dc, bg));
     SelectObject(dc, GetStockObject(NULL_PEN));
@@ -237,7 +211,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         dc,
         if item.itemState & ODS_DISABLED != 0 {
             p.muted
-        } else if brand {
+        } else if primary {
             rgb(23, 55, 38)
         } else {
             p.ink
@@ -246,12 +220,50 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     if id == BRAND && THEME.get() == Theme::Pirate {
         let size = rect.bottom - rect.top - 6;
         pirate::flag(dc, (rect.right - size) / 2, 3, size);
+    } else if matches!(id, NEW_TAB | CLOSE_TAB | MENU | BACK | FORWARD) {
+        let cx = (rect.left + rect.right) / 2;
+        let cy = (rect.top + rect.bottom) / 2;
+        let d = ((rect.bottom - rect.top) * 5 / 30).max(3);
+        let color = if item.itemState & ODS_DISABLED != 0 {
+            p.line
+        } else {
+            p.ink
+        };
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(dc, color);
+        let line = |x1, y1, x2, y2| {
+            MoveToEx(dc, cx + x1, cy + y1, null_mut());
+            LineTo(dc, cx + x2, cy + y2);
+        };
+        match id {
+            NEW_TAB => {
+                line(-d, 0, d + 1, 0);
+                line(0, -d, 0, d + 1);
+            }
+            CLOSE_TAB => {
+                line(-d, -d, d + 1, d + 1);
+                line(-d, d, d + 1, -d - 1);
+            }
+            MENU => {
+                SelectObject(dc, brush(dc, color));
+                for x in [-d, 0, d] {
+                    Ellipse(dc, cx + x - 1, cy - 1, cx + x + 2, cy + 2);
+                }
+            }
+            BACK | FORWARD => {
+                let dir = if id == BACK { -1 } else { 1 };
+                line(-dir * d, 0, dir * d, 0);
+                line(0, -d, dir * d, 0);
+                line(dir * d, 0, 0, d);
+            }
+            _ => {}
+        }
     } else if matches!(id, RELOAD | GO) {
         let x = (rect.left + rect.right) / 2;
         let y = (rect.top + rect.bottom) / 2;
         let r = ((rect.bottom - rect.top) * 7 / 32).max(4);
         SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCPenColor(dc, p.ink);
+        SetDCPenColor(dc, if primary { rgb(50, 36, 19) } else { p.ink });
         SelectObject(dc, GetStockObject(NULL_BRUSH));
         if id == RELOAD {
             Arc(
@@ -304,6 +316,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     RestoreDC(dc, saved);
 }
 
+unsafe fn is_web_home(frame: HWND) -> bool {
+    let label = GetDlgItem(frame, HOME_LABEL as i32);
+    !label.is_null() && GetWindowLongW(label, GWL_STYLE) as u32 & WS_VISIBLE != 0
+}
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
         WM_COMMAND if lp != 0 && wp >> 16 == BN_CLICKED as usize => {
@@ -332,22 +348,37 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             GetClientRect(hwnd, &mut rect);
             let p = Palette::current();
             FillRect(dc, &rect, brush(dc, p.paper));
-            let h = rect.bottom;
             let scale = GetDpiForWindow(hwnd).max(96) as i32;
-            rect.bottom = 84 * scale / 96;
+            let home = is_web_home(hwnd);
+            rect.bottom = (if home { 44 } else { 88 }) * scale / 96;
             FillRect(dc, &rect, brush(dc, p.rail));
-            rect.top = h - 30 * scale / 96;
-            rect.bottom = h;
-            FillRect(dc, &rect, brush(dc, p.rail));
+            let edge = RECT {
+                top: rect.bottom - 1,
+                ..rect
+            };
+            FillRect(dc, &edge, brush(dc, p.line));
             let edit = GetDlgItem(hwnd, 7);
             if !edit.is_null() {
                 let saved = SaveDC(dc);
                 GetWindowRect(edit, &mut rect);
-                MapWindowPoints(null_mut(), hwnd, &mut rect as *mut RECT as *mut POINT, 2);
-                InflateRect(&mut rect, 5, 5);
-                SelectObject(dc, brush(dc, p.paper));
-                SelectObject(dc, GetStockObject(NULL_PEN));
-                RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+                MapWindowPoints(null_mut(), hwnd, (&mut rect as *mut RECT).cast(), 2);
+                let s = |n: i32| n * scale / 96;
+                rect.left -= s(14);
+                rect.right += s(if home { 60 } else { 10 });
+                rect.top -= s(if home { 13 } else { 6 });
+                rect.bottom += s(if home { 12 } else { 6 });
+                SelectObject(dc, brush(dc, p.field));
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SetDCPenColor(dc, p.line);
+                RoundRect(
+                    dc,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    s(16),
+                    s(16),
+                );
                 RestoreDC(dc, saved);
             }
             1
@@ -355,10 +386,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wp as HDC;
             let p = Palette::current();
-            let bg = if msg == WM_CTLCOLOREDIT || GetDlgCtrlID(lp as HWND) == HOME_LABEL as i32 {
-                p.paper
+            let bg = if msg == WM_CTLCOLOREDIT {
+                p.field
             } else {
-                p.rail
+                p.paper
             };
             SetBkColor(dc, bg);
             SetTextColor(
@@ -476,15 +507,21 @@ impl Controls {
         let tabs = child(
             WC_TABCONTROLW,
             "",
-            WS_TABSTOP | TCS_SINGLELINE | TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH,
+            WS_TABSTOP | TCS_SINGLELINE | TCS_FIXEDWIDTH | WS_CLIPCHILDREN,
             TABS_ID,
         );
-        let plus = child(w!("BUTTON"), "+", WS_TABSTOP | BS_OWNERDRAW as u32, NEW_TAB);
+        tabs::install(tabs)?;
         let close = child(
             w!("BUTTON"),
-            "×",
+            "Закрыть вкладку",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             CLOSE_TAB,
+        );
+        let plus = child(
+            w!("BUTTON"),
+            "Новая вкладка",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            NEW_TAB,
         );
         let mode_button = child(
             w!("BUTTON"),
@@ -508,27 +545,35 @@ impl Controls {
             13,
             BANNER,
         );
-        let query = child(
-            w!("EDIT"),
-            "",
-            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-            QUERY_ID,
-        );
-        let submit = child(
-            w!("BUTTON"),
-            "Найти",
-            WS_TABSTOP | BS_OWNERDRAW as u32,
-            SEARCH,
-        );
+        let (query, submit) = if mode == Mode::Reader {
+            let query = child(
+                w!("EDIT"),
+                "",
+                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                QUERY_ID,
+            );
+            let submit = child(
+                w!("BUTTON"),
+                "Найти",
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                SEARCH,
+            );
+            if query.is_null() || submit.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            (query, submit)
+        } else {
+            (null_mut(), null_mut())
+        };
         let buttons = [
             if THEME.get() == Theme::Pirate {
                 "☠"
             } else {
                 "GG"
             },
-            "←",
-            "→",
-            "↻",
+            "Назад",
+            "Вперёд",
+            "Обновить",
             "Перейти",
             "Вид",
         ];
@@ -554,23 +599,49 @@ impl Controls {
             8,
         );
         let status = child(w!("STATIC"), "", 0, 9);
-        if [
-            edit,
-            page,
-            status,
-            tabs,
-            plus,
-            close,
-            query,
-            submit,
-            banner,
-            mode_button,
-        ]
-        .into_iter()
-        .chain(buttons)
-        .any(|h| h.is_null())
+        if [edit, page, status, tabs, plus, close, banner, mode_button]
+            .into_iter()
+            .chain(buttons)
+            .any(|h| h.is_null())
         {
             return Err(std::io::Error::last_os_error().to_string());
+        }
+        let tips = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            0,
+            0,
+            0,
+            0,
+            frame,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if !tips.is_null() {
+            for (control, label) in [
+                (close, w!("Закрыть вкладку (Ctrl+W)")),
+                (plus, w!("Новая вкладка (Ctrl+T)")),
+                (buttons[0], w!("Начальная страница")),
+                (buttons[1], w!("Назад (Alt+←)")),
+                (buttons[2], w!("Вперёд (Alt+→)")),
+                (buttons[3], w!("Обновить (F5)")),
+                (buttons[4], w!("Перейти (Enter)")),
+                (buttons[5], w!("Оформление и масштаб")),
+                (mode_button, w!("Выбрать режим браузера")),
+            ] {
+                let tool = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: frame,
+                    uId: control as usize,
+                    lpszText: label.cast_mut(),
+                    ..Default::default()
+                };
+                SendMessageW(tips, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
+            }
         }
         let dpi = GetDpiForWindow(frame).max(96) as i32;
         let font = CreateFontW(
@@ -629,65 +700,79 @@ impl Controls {
         })
     }
 
+    pub unsafe fn web_home(&self, home: bool) {
+        ShowWindow(self.home_label, if home { SW_SHOW } else { SW_HIDE });
+        ShowWindow(self.banner, if home { SW_SHOW } else { SW_HIDE });
+        for &button in &self.buttons[..4] {
+            ShowWindow(button, if home { SW_HIDE } else { SW_SHOW });
+        }
+        InvalidateRect(self.frame, null(), 1);
+    }
+
     pub unsafe fn layout(&self) {
         let s = |n: i32| n * self.dpi / 96;
-        let mut r = RECT::default();
-        GetClientRect(self.frame, &mut r);
-        let (w, h) = (r.right, r.bottom);
+        let mut rect = RECT::default();
+        GetClientRect(self.frame, &mut rect);
+        let (w, h) = (rect.right, rect.bottom);
         let place = |wnd, x, y, width, height| MoveWindow(wnd, x, y, width, height, 1);
-        for (i, (x, width)) in [(12, 38), (54, 34), (90, 34), (126, 34)]
-            .into_iter()
-            .enumerate()
-        {
-            place(self.buttons[i], s(x), s(46), s(width), s(32));
-        }
-        place(self.edit, s(174), s(51), (w - s(278)).max(s(40)), s(24));
-        place(self.buttons[4], w - s(94), s(46), s(32), s(32));
-        place(self.buttons[5], w - s(58), s(46), s(48), s(34));
-        let tab_width = s(145);
         let count = SendMessageW(self.tabs, TCM_GETITEMCOUNT, 0, 0) as i32;
-        let width = (count.saturating_mul(tab_width + s(5)) + s(16)).min(w - s(210));
+        let available = (w - s(245)).max(s(140));
+        let tab_width = ((available - s(16)) / count.max(1) - s(4)).clamp(s(84), s(168));
+        let width = (count.saturating_mul(tab_width + s(4)) + s(16)).min(available);
         SendMessageW(
             self.tabs,
             TCM_SETITEMSIZE,
             0,
-            (tab_width | (s(23) << 16)) as isize,
+            (tab_width | (s(32) << 16)) as isize,
         );
-        place(self.tabs, s(12), s(8), width, s(28));
-        place(self.plus, width + s(18), s(7), s(34), s(28));
-        place(self.close, width + s(56), s(7), s(34), s(28));
-        place(self.mode_button, w - s(102), s(7), s(90), s(28));
-        let search = GetWindowLongW(self.query, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        place(self.tabs, s(8), s(5), width, s(34));
+        place(self.close, width + s(12), s(6), s(31), s(32));
+        place(self.plus, width + s(45), s(6), s(31), s(32));
+        place(self.mode_button, w - s(140), s(7), s(91), s(29));
+        place(self.buttons[MENU - 1], w - s(44), s(6), s(32), s(32));
+        let home = is_web_home(self.frame);
+        let search = self.mode == Mode::Reader
+            && GetWindowLongW(self.query, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         let hero = GetWindowLongW(self.banner, GWL_STYLE) as u32 & WS_VISIBLE != 0;
-        if !self.home_label.is_null() {
-            ShowWindow(self.home_label, if search { SW_SHOW } else { SW_HIDE });
-        }
-        let top = if hero {
-            let m = ((w - s(890)) / 2).max(s(16));
-            place(self.banner, m, s(90), w - 2 * m, s(96));
-            194
-        } else if search {
-            124
+        let top = if home {
+            let width = (w - s(80)).min(s(576));
+            let left = (w - width) / 2;
+            let y = ((h - s(175)) / 2).max(s(55));
+            place(self.banner, left, y, width, s(62));
+            place(self.home_label, left, y + s(80), width, s(21));
+            place(self.edit, left + s(14), y + s(118), width - s(74), s(24));
+            place(
+                self.buttons[GO - 1],
+                left + width - s(43),
+                y + s(114),
+                s(33),
+                s(32),
+            );
+            44
         } else {
-            84
-        };
-        if self.mode == Mode::Web && search {
-            let width = (w - s(72)).min(s(620));
-            let x = (w - width) / 2;
-            let y = (h / 2 - s(86)).max(s(90));
-            if hero {
-                place(self.banner, x, y, width, s(96));
+            for (i, x) in [12, 50, 86, 122].into_iter().enumerate() {
+                place(self.buttons[i], s(x), s(49), s(32), s(32));
             }
-            let input_y = if hero { y + s(111) } else { y + s(40) };
-            place(self.home_label, x, input_y, width, s(21));
-            let input_y = input_y + s(24);
-            place(self.query, x, input_y, width - s(94), s(32));
-            place(self.submit, x + width - s(84), input_y, s(84), s(32));
-        } else if search {
-            place(self.query, s(22), s(88), w - s(124), s(25));
-            place(self.submit, w - s(90), s(84), s(76), s(32));
-        }
-        let ph = (h - s(top + 30)).max(1);
+            place(self.edit, s(178), s(53), (w - s(237)).max(s(40)), s(23));
+            place(self.buttons[GO - 1], w - s(42), s(49), s(32), s(32));
+            if hero {
+                let margin = ((w - s(790)) / 2).max(s(24));
+                place(self.banner, margin, s(102), w - 2 * margin, s(62));
+                168
+            } else if search {
+                place(self.query, s(22), s(96), w - s(124), s(28));
+                place(self.submit, w - s(90), s(94), s(76), s(32));
+                134
+            } else {
+                88
+            }
+        };
+        let footer = if GetWindowLongW(self.status, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+            30
+        } else {
+            0
+        };
+        let ph = (h - s(top + footer)).max(1);
         place(self.page, 0, s(top), w, ph);
         let margin = ((w - s(790)) / 2).max(s(24));
         let rc = RECT {

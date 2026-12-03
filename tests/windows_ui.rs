@@ -59,6 +59,20 @@ fn text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..count])
 }
 
+unsafe fn assert_tab_controls(window: HWND) {
+    use windows_sys::Win32::Foundation::RECT;
+    unsafe {
+        let mut close = RECT::default();
+        let mut add = RECT::default();
+        assert_ne!(GetWindowRect(GetDlgItem(window, 17), &mut close), 0);
+        assert_ne!(GetWindowRect(GetDlgItem(window, 16), &mut add), 0);
+        assert!(
+            close.right <= add.left,
+            "close tab must be to the left of new tab"
+        );
+    }
+}
+
 fn memory(child: &Child) -> usize {
     let mut info = PROCESS_MEMORY_COUNTERS::default();
     let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -120,6 +134,7 @@ fn desktop_navigation() {
                 previous = hwnd;
             }
         });
+        assert_tab_controls(window);
         let home_bytes = memory(&app.0);
         let edit = GetDlgItem(window, 7);
         let page = GetDlgItem(window, 8);
@@ -211,6 +226,11 @@ fn web_home_is_lazy_and_remembers_reader() {
         .unwrap());
     unsafe {
         let frame = wait_for(|| find_window(w!("GGWebWindow"), Some(web.0.id()), "Новая вкладка"));
+        assert_tab_controls(frame);
+        assert!(
+            GetDlgItem(frame, 20).is_null(),
+            "web home uses the main address field"
+        );
         SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
         wait_for(|| {
             (SendMessageW(

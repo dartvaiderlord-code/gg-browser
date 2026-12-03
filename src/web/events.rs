@@ -27,6 +27,7 @@ pub(super) unsafe fn shortcut(key: u16) -> Option<usize> {
         VK_OEM_MINUS | VK_SUBTRACT if down(VK_CONTROL) => SMALLER,
         VK_LEFT if down(VK_MENU) => BACK,
         VK_RIGHT if down(VK_MENU) => FORWARD,
+        VK_HOME if down(VK_MENU) => BRAND,
         VK_F5 => RELOAD,
         _ => return None,
     })

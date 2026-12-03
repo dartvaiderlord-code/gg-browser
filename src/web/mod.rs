@@ -98,7 +98,6 @@ struct Tab {
     title: String,
     status: String,
     draft: Option<String>,
-    home_input: String,
     pending: Option<Destination>,
     creating: bool,
     view: Option<View>,
@@ -122,9 +121,8 @@ impl Browser {
             id: self.next,
             url: String::new(),
             title: "Новая вкладка".into(),
-            status: "Веб · WebView2".into(),
+            status: String::new(),
             draft: None,
-            home_input: String::new(),
             pending: None,
             creating: false,
             view: None,
@@ -150,13 +148,11 @@ impl Browser {
         {
             let draft = value(self.ui.edit);
             old.draft = (draft != old.url).then_some(draft);
-            old.home_input = value(self.ui.query);
             if let Some(v) = &old.view {
                 let _ = v.visible(false);
             }
         }
         self.active = i;
-        title(self.ui.query, &self.tabs[i].home_input);
         self.display();
         if let Some(v) = &self.tabs[i].view {
             let _ = v
@@ -170,22 +166,20 @@ impl Browser {
         SendMessageW(self.ui.tabs, TCM_SETCURSEL, self.active, 0);
         title(self.ui.edit, t.draft.as_deref().unwrap_or(&t.url));
         title(self.ui.frame, &format!("{} — GG Browser", t.title));
-        title(self.ui.status, &t.status);
-        ShowWindow(
-            self.ui.banner,
-            if home && THEME.get() == Theme::Pirate {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        ShowWindow(self.ui.query, if home { SW_SHOW } else { SW_HIDE });
-        ShowWindow(self.ui.submit, if home { SW_SHOW } else { SW_HIDE });
+        self.feedback(&t.status);
+        self.ui.web_home(home);
         self.layout();
         if let Some(v) = &t.view {
             let _ = v.visible(true);
         }
         self.navigation();
+    }
+    unsafe fn feedback(&self, text: &str) {
+        title(self.ui.status, text);
+        ShowWindow(
+            self.ui.status,
+            if text.is_empty() { SW_HIDE } else { SW_SHOW },
+        );
     }
     unsafe fn layout(&self) {
         self.ui.layout();
@@ -238,14 +232,13 @@ impl Browser {
             .iter()
             .position(|t| t.id == active_id)
             .unwrap_or(i.min(self.tabs.len() - 1));
-        title(self.ui.query, &self.tabs[self.active].home_input);
         self.display();
     }
     unsafe fn navigate(&mut self, i: usize, input: String) {
         let url = match address(&input) {
             Ok(u) => u.to_string(),
             Err(e) => {
-                title(self.ui.status, &e);
+                self.feedback(&e);
                 return;
             }
         };
@@ -427,14 +420,10 @@ impl Browser {
             }
             Event::Loading(id, loading) => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    t.status = if loading {
-                        "Загрузка…"
-                    } else {
-                        "Веб · WebView2"
-                    }
-                    .into();
+                    t.status = if loading { "Загрузка…" } else { "" }.into();
                     if id == self.tabs[self.active].id {
-                        title(self.ui.status, &self.tabs[self.active].status);
+                        self.feedback(&self.tabs[self.active].status);
+                        self.layout();
                     }
                 }
             }
@@ -462,14 +451,7 @@ impl Browser {
     unsafe fn action(&mut self, action: usize) -> WinResult<()> {
         let i = self.active;
         match action {
-            GO | SEARCH => self.navigate(
-                i,
-                value(if action == GO {
-                    self.ui.edit
-                } else {
-                    self.ui.query
-                }),
-            ),
+            GO => self.navigate(i, value(self.ui.edit)),
             RELOAD if self.tabs[i].view.is_none() && !self.tabs[i].url.is_empty() => {
                 self.navigate(i, self.tabs[i].url.clone())
             }
@@ -493,7 +475,7 @@ impl Browser {
                     action,
                     Some(url.as_str()).filter(|s| address(s).is_ok()),
                 ) {
-                    title(self.ui.status, &e.to_string());
+                    self.feedback(&e.to_string());
                 }
             }
             MENU => self.ui.menu(self.points),
@@ -507,7 +489,7 @@ impl Browser {
                     _ => self.points = (self.points - 1).max(9),
                 }
                 if let Err(e) = save_preferences(self.points) {
-                    title(self.ui.status, &e.to_string());
+                    self.feedback(&e.to_string());
                 }
                 for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                     v.controller.SetZoomFactor(self.points as f64 / 13.)?;
@@ -535,13 +517,6 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
     THEME.set(theme);
     let ui = Controls::new(Mode::Web)?;
     ShowWindow(ui.page, SW_HIDE);
-    SendMessageW(
-        ui.query,
-        EM_SETCUEBANNER,
-        1,
-        wide("Введите адрес сайта").as_ptr() as isize,
-    );
-    title(ui.submit, "Перейти");
     let queue = Queue {
         frame: ui.frame,
         events: Default::default(),
@@ -576,7 +551,7 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
             },
             ACTION => {
                 if let Err(e) = b.action(msg.wParam) {
-                    title(b.ui.status, &e.to_string());
+                    b.feedback(&e.to_string());
                 }
             }
             SWITCH => b.select(msg.wParam),
@@ -585,19 +560,11 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
                 let action = shortcut(msg.wParam as u16).or_else(|| {
                     (msg.wParam == VK_RETURN as usize)
                         .then(|| GetFocus())
-                        .and_then(|h| {
-                            if h == b.ui.edit {
-                                Some(GO)
-                            } else if h == b.ui.query {
-                                Some(SEARCH)
-                            } else {
-                                None
-                            }
-                        })
+                        .and_then(|h| if h == b.ui.edit { Some(GO) } else { None })
                 });
                 if let Some(action) = action {
                     if let Err(e) = b.action(action) {
-                        title(b.ui.status, &e.to_string());
+                        b.feedback(&e.to_string());
                     }
                     continue;
                 }

@@ -38,3 +38,7 @@ if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
 fi
 cargo test --locked
 cargo build --locked --release --target x86_64-pc-windows-gnu
+# MinGW uses the SDK's redistributable loader; MSVC links that loader statically.
+loader=$(cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-gnu |
+    python3 -c 'import json, pathlib, sys; p = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == "webview2-com-sys"); print(pathlib.Path(p["manifest_path"]).parent / "x64" / "WebView2Loader.dll")')
+cp "$loader" target/x86_64-pc-windows-gnu/release/WebView2Loader.dll

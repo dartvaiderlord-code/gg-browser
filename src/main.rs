@@ -1,14 +1,29 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod desktop;
+mod web;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    if gg_browser::javascript::worker_requested() {
-        return gg_browser::javascript::worker_main();
+    use gg_browser::chrome::{Mode, message};
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    let (mode, url) = match first.as_deref() {
+        Some("--reader") => (Mode::Reader, args.next()),
+        Some("--web") => (Mode::Web, args.next()),
+        _ => (Mode::preferred(), first),
+    };
+    let result = if mode == Mode::Web {
+        unsafe { web::run(url) }
+    } else {
+        mode.launch(url.as_deref()).map_err(|e| {
+            format!("Не удалось открыть режим чтения. Распакуйте оба EXE в одну папку.\n{e}")
+        })
+    };
+    if let Err(e) = result {
+        message(&e);
+        return std::process::ExitCode::FAILURE;
     }
-    desktop::run();
     std::process::ExitCode::SUCCESS
 }
 

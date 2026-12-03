@@ -7,23 +7,10 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::InvalidateRect,
     UI::{
-        Controls::{EM_SETSEL, NMHDR},
+        Controls::EM_SETSEL,
         WindowsAndMessaging::{SendMessageW, SetWindowTextW, WM_SETREDRAW, WM_USER},
     },
 };
-
-pub const EN_LINK: u32 = 0x070b;
-
-// richedit.h uses #pragma pack(4) around ENLINK, with an already-defined NMHDR.
-#[repr(C, packed(4))]
-pub struct LinkNotice {
-    pub header: NMHDR,
-    pub message: u32,
-    pub wparam: usize,
-    pub lparam: isize,
-    pub start: i32,
-    pub end: i32,
-}
 
 #[repr(C)]
 #[derive(Default)]

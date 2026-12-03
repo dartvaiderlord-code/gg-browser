@@ -11,7 +11,11 @@ struct Worker(Child, BufReader<ChildStdout>);
 impl Worker {
     fn new() -> Self {
         let exe = std::env::current_exe().unwrap();
-        let name = format!("gg-browser{}", std::env::consts::EXE_SUFFIX);
+        let name = if cfg!(windows) {
+            "gg-reader.exe"
+        } else {
+            "gg-browser"
+        };
         let mut child = Command::new(exe.parent().unwrap().parent().unwrap().join(name))
             .arg("--gg-script-worker")
             .env("no_proxy", "127.0.0.1")

@@ -11,10 +11,23 @@ jobs:
         run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --release -- --nocapture
-      - run: cargo build --locked --release
+      - run: cargo test --locked --release -- --nocapture --test-threads=1
+      - name: Ensure WebView2 Runtime is available for integration tests
+        shell: pwsh
+        run: |
+          $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe"
+          if (!(Test-Path $runtime)) {
+            $installer = Join-Path $env:RUNNER_TEMP "MicrosoftEdgeWebview2Setup.exe"
+            Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $installer
+            $install = Start-Process $installer -ArgumentList "/silent","/install" -Wait -PassThru
+            if ($install.ExitCode -ne 0) { throw "WebView2 installer returned $($install.ExitCode)" }
+          }
+      - run: cargo test --locked --release --test windows_ui webview2_navigation -- --ignored --nocapture
+      - run: cargo build --locked --release --bins
       - uses: actions/upload-artifact@v4
         with:
           name: gg-browser-windows-x64
-          path: target/release/gg-browser.exe
+          path: |
+            target/release/gg-browser.exe
+            target/release/gg-reader.exe
           if-no-files-found: error

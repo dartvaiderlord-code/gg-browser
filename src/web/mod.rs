@@ -1,0 +1,600 @@
+//! The native home needs no runtime. COM events are delivered back to the owning UI loop.
+#![allow(unsafe_op_in_unsafe_fn)]
+mod events;
+use events::*;
+use gg_browser::{address, chrome::*};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    ptr::{null, null_mut},
+    rc::Rc,
+};
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::{
+    Win32::{
+        Foundation::{E_POINTER, HWND as WinHwnd, RECT as WinRect},
+        System::Com::*,
+    },
+    core::{Interface, PCWSTR, Result as WinResult},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+const UPDATE: u32 = WM_APP + 30;
+const FOCUS_ADDRESS: usize = 50;
+const NEXT_TAB: usize = 51;
+const PREV_TAB: usize = 52;
+
+#[derive(Clone)]
+struct Queue {
+    frame: HWND,
+    events: Rc<RefCell<VecDeque<Event>>>,
+}
+impl Queue {
+    fn send(&self, event: Event) {
+        self.events.borrow_mut().push_back(event);
+        unsafe {
+            PostMessageW(self.frame, UPDATE, 0, 0);
+        }
+    }
+}
+enum Event {
+    Environment(WinResult<ICoreWebView2Environment>),
+    Controller(u64, WinResult<ICoreWebView2Controller>),
+    Changed(u64),
+    Loading(u64, bool),
+    Error(u64, String),
+    NewTab(String),
+    Popup(Popup),
+    Close(u64),
+}
+struct Popup {
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+impl Drop for Popup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
+}
+enum Destination {
+    Url(String),
+    Popup(Popup),
+}
+struct View {
+    controller: ICoreWebView2Controller,
+    core: ICoreWebView2,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+struct Tab {
+    id: u64,
+    url: String,
+    title: String,
+    status: String,
+    draft: Option<String>,
+    home_input: String,
+    pending: Option<Destination>,
+    creating: bool,
+    view: Option<View>,
+}
+struct Browser {
+    ui: Controls,
+    queue: Queue,
+    tabs: Vec<Tab>,
+    active: usize,
+    next: u64,
+    env: Option<ICoreWebView2Environment>,
+    starting: bool,
+    com: bool,
+    points: i32,
+}
+impl Browser {
+    unsafe fn tab(&mut self, background: bool) -> usize {
+        let index = self.tabs.len();
+        self.next += 1;
+        self.tabs.push(Tab {
+            id: self.next,
+            url: String::new(),
+            title: "Новая вкладка".into(),
+            status: "Веб · WebView2".into(),
+            draft: None,
+            home_input: String::new(),
+            pending: None,
+            creating: false,
+            view: None,
+        });
+        self.label(index, true);
+        if !background {
+            self.select(index);
+            self.ui.address_focus();
+        } else {
+            self.layout();
+        }
+        index
+    }
+    unsafe fn label(&self, i: usize, insert: bool) {
+        self.ui.tab_label(i, &self.tabs[i].title, insert);
+    }
+    unsafe fn select(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.active != i
+            && let Some(old) = self.tabs.get_mut(self.active)
+        {
+            let draft = value(self.ui.edit);
+            old.draft = (draft != old.url).then_some(draft);
+            old.home_input = value(self.ui.query);
+            if let Some(v) = &old.view {
+                let _ = v.controller.SetIsVisible(false);
+            }
+        }
+        self.active = i;
+        title(self.ui.query, &self.tabs[i].home_input);
+        self.display();
+        if let Some(v) = &self.tabs[i].view {
+            let _ = v
+                .controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+    unsafe fn display(&self) {
+        let t = &self.tabs[self.active];
+        let home = t.view.is_none() && t.pending.is_none();
+        SendMessageW(self.ui.tabs, TCM_SETCURSEL, self.active, 0);
+        title(self.ui.edit, t.draft.as_deref().unwrap_or(&t.url));
+        title(self.ui.frame, &format!("{} — GG Browser", t.title));
+        title(self.ui.status, &t.status);
+        ShowWindow(
+            self.ui.banner,
+            if home && THEME.get() == Theme::Pirate {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+        ShowWindow(self.ui.query, if home { SW_SHOW } else { SW_HIDE });
+        ShowWindow(self.ui.submit, if home { SW_SHOW } else { SW_HIDE });
+        self.layout();
+        if let Some(v) = &t.view {
+            let _ = v.controller.SetIsVisible(true);
+        }
+        self.navigation();
+    }
+    unsafe fn layout(&self) {
+        self.ui.layout();
+        if let Some(v) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
+            let mut rect = RECT::default();
+            GetWindowRect(self.ui.page, &mut rect);
+            MapWindowPoints(
+                null_mut(),
+                self.ui.frame,
+                (&mut rect as *mut RECT).cast(),
+                2,
+            );
+            let _ = v.controller.SetBounds(WinRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            });
+            let _ = v.controller.NotifyParentWindowPositionChanged();
+        }
+    }
+    unsafe fn navigation(&self) {
+        let mut back = windows::core::BOOL(0);
+        let mut forward = back;
+        if let Some(v) = &self.tabs[self.active].view {
+            let _ = v.core.CanGoBack(&mut back);
+            let _ = v.core.CanGoForward(&mut forward);
+        }
+        EnableWindow(self.ui.buttons[BACK - 1], back.0);
+        EnableWindow(self.ui.buttons[FORWARD - 1], forward.0);
+    }
+    unsafe fn close(&mut self, i: usize) {
+        let active_id = self.tabs[self.active].id;
+        self.tabs.remove(i);
+        SendMessageW(self.ui.tabs, TCM_DELETEITEM, i, 0);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.tab(false);
+            return;
+        }
+        self.active = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(i.min(self.tabs.len() - 1));
+        title(self.ui.query, &self.tabs[self.active].home_input);
+        self.display();
+    }
+    unsafe fn navigate(&mut self, i: usize, input: String) {
+        let url = match address(&input) {
+            Ok(u) => u.to_string(),
+            Err(e) => {
+                title(self.ui.status, &e);
+                return;
+            }
+        };
+        let t = &mut self.tabs[i];
+        t.draft = None;
+        t.url = url.clone();
+        t.status = "Загрузка…".into();
+        if let Some(v) = &t.view {
+            if let Err(e) = v.core.Navigate(PCWSTR(wide(&url).as_ptr())) {
+                self.fail(i, e.to_string());
+            }
+            return;
+        }
+        t.pending = Some(Destination::Url(url));
+        self.start(i);
+        if i == self.active {
+            self.display();
+        }
+    }
+    unsafe fn start(&mut self, i: usize) {
+        if let Some(environment) = &self.env {
+            let tab = &mut self.tabs[i];
+            if tab.creating {
+                return;
+            }
+            let queue = self.queue.clone();
+            let id = tab.id;
+            let callback = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |result, ctrl| {
+                    queue.send(Event::Controller(
+                        id,
+                        result.and_then(|_| ctrl.ok_or_else(|| E_POINTER.into())),
+                    ));
+                    Ok(())
+                },
+            ));
+            let result =
+                environment.CreateCoreWebView2Controller(WinHwnd(self.ui.frame), &callback);
+            match result {
+                Ok(()) => tab.creating = true,
+                Err(e) => self.fail(i, e.to_string()),
+            }
+        } else if !self.starting {
+            self.starting = true;
+            let result = (|| -> std::result::Result<(), String> {
+                if !self.com {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                        .ok()
+                        .map_err(|e| e.to_string())?;
+                    self.com = true;
+                }
+                let dir = std::path::PathBuf::from(
+                    std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?,
+                )
+                .join("GG Browser")
+                .join("WebView2");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                use std::os::windows::ffi::OsStrExt;
+                let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+                let queue = self.queue.clone();
+                let callback = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |result, env| {
+                        queue.send(Event::Environment(
+                            result.and_then(|_| env.ok_or_else(|| E_POINTER.into())),
+                        ));
+                        Ok(())
+                    },
+                ));
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    PCWSTR(path.as_ptr()),
+                    None,
+                    &callback,
+                )
+                .map_err(|e| e.to_string())
+            })();
+            if let Err(e) = result {
+                self.environment_failed(&e);
+            }
+        }
+    }
+    unsafe fn environment_failed(&mut self, e: &str) {
+        self.starting = false;
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].pending.is_some() {
+                self.fail(i,format!("WebView2 недоступен. Установите Microsoft Edge WebView2 Runtime или выберите «Чтение». {e}"));
+            }
+        }
+    }
+    unsafe fn fail(&mut self, i: usize, error: String) {
+        let t = &mut self.tabs[i];
+        t.pending = None;
+        t.creating = false;
+        t.status = error;
+        if i == self.active {
+            self.display();
+        }
+    }
+    unsafe fn event(&mut self, event: Event) {
+        match event {
+            Event::Environment(Ok(env)) => {
+                self.starting = false;
+                self.env = Some(env);
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].pending.is_some() {
+                        self.start(i);
+                    }
+                }
+            }
+            Event::Environment(Err(e)) => self.environment_failed(&e.to_string()),
+            Event::Controller(id, res) => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+                    if let Ok(ctrl) = res {
+                        let _ = ctrl.Close();
+                    }
+                    return;
+                };
+                self.tabs[i].creating = false;
+                let res = res.and_then(|ctrl| {
+                    let core = ctrl.CoreWebView2()?;
+                    let view = View {
+                        controller: ctrl,
+                        core,
+                    };
+                    view.controller.SetIsVisible(false)?;
+                    view.controller.SetZoomFactor(self.points as f64 / 13.)?;
+                    install(&view, self.env.as_ref().unwrap(), id, &self.queue)?;
+                    match self.tabs[i].pending.take() {
+                        Some(Destination::Url(url)) => {
+                            view.core.Navigate(PCWSTR(wide(&url).as_ptr()))?
+                        }
+                        Some(Destination::Popup(popup)) => popup.args.SetNewWindow(&view.core)?,
+                        None => return Ok(()),
+                    }
+                    self.tabs[i].view = Some(view);
+                    Ok(())
+                });
+                if let Err(e) = res {
+                    self.fail(i, e.to_string());
+                }
+                if i == self.active {
+                    self.display();
+                }
+            }
+            Event::Changed(id) => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+                    return;
+                };
+                let t = &mut self.tabs[i];
+                let Some(v) = &t.view else {
+                    return;
+                };
+                let url = read(|p| v.core.Source(p)).unwrap_or_default();
+                let name = read(|p| v.core.DocumentTitle(p)).unwrap_or_default();
+                t.title = if name.trim().is_empty() {
+                    url.clone()
+                } else {
+                    name
+                };
+                let changed = t.url != url;
+                let show_source = i == self.active
+                    && (GetFocus() != self.ui.edit || value(self.ui.edit) == t.url);
+                t.url = url;
+                self.label(i, false);
+                if i == self.active {
+                    title(
+                        self.ui.frame,
+                        &format!("{} — GG Browser", self.tabs[i].title),
+                    );
+                    if changed && show_source {
+                        title(self.ui.edit, &self.tabs[i].url);
+                        self.tabs[i].draft = None;
+                    }
+                    self.navigation();
+                }
+            }
+            Event::Loading(id, loading) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.status = if loading {
+                        "Загрузка…"
+                    } else {
+                        "Веб · WebView2"
+                    }
+                    .into();
+                    if id == self.tabs[self.active].id {
+                        title(self.ui.status, &self.tabs[self.active].status);
+                    }
+                }
+            }
+            Event::Error(id, msg) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.fail(i, msg);
+                }
+            }
+            Event::NewTab(url) => {
+                let i = self.tab(true);
+                self.navigate(i, url);
+            }
+            Event::Popup(popup) => {
+                let i = self.tab(false);
+                self.tabs[i].pending = Some(Destination::Popup(popup));
+                self.start(i);
+            }
+            Event::Close(id) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.close(i);
+                }
+            }
+        }
+    }
+    unsafe fn action(&mut self, action: usize) -> WinResult<()> {
+        let i = self.active;
+        match action {
+            GO | SEARCH => self.navigate(
+                i,
+                value(if action == GO {
+                    self.ui.edit
+                } else {
+                    self.ui.query
+                }),
+            ),
+            RELOAD if self.tabs[i].view.is_none() && !self.tabs[i].url.is_empty() => {
+                self.navigate(i, self.tabs[i].url.clone())
+            }
+            NEW_TAB => {
+                self.tab(false);
+            }
+            CLOSE_TAB => self.close(i),
+            BRAND => {
+                self.tab(false);
+            }
+            NEXT_TAB | PREV_TAB => {
+                let n = self.tabs.len();
+                self.select((i + if action == NEXT_TAB { 1 } else { n - 1 }) % n);
+            }
+            FOCUS_ADDRESS => self.ui.address_focus(),
+            MODE_MENU => self.ui.mode_menu(),
+            WEB_MODE | READER_MODE => {
+                let url = &self.tabs[i].url;
+                if let Err(e) = choose_mode(
+                    Mode::Web,
+                    action,
+                    Some(url.as_str()).filter(|s| address(s).is_ok()),
+                ) {
+                    title(self.ui.status, &e.to_string());
+                }
+            }
+            MENU => self.ui.menu(self.points),
+            RESET | LARGER | SMALLER | DARK | PIRATE | LIGHT => {
+                match action {
+                    DARK => THEME.set(Theme::Dark),
+                    LIGHT => THEME.set(Theme::Light),
+                    PIRATE => THEME.set(Theme::Pirate),
+                    RESET => self.points = 13,
+                    LARGER => self.points = (self.points + 1).min(24),
+                    _ => self.points = (self.points - 1).max(9),
+                }
+                if let Err(e) = save_preferences(self.points) {
+                    title(self.ui.status, &e.to_string());
+                }
+                for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                    v.controller.SetZoomFactor(self.points as f64 / 13.)?;
+                }
+                InvalidateRect(self.ui.frame, null(), 1);
+                self.display();
+            }
+            _ => {
+                if let Some(v) = &self.tabs[i].view {
+                    match action {
+                        BACK => v.core.GoBack()?,
+                        FORWARD => v.core.GoForward()?,
+                        RELOAD => v.core.Reload()?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
+    let (theme, points) = preferences();
+    THEME.set(theme);
+    let ui = Controls::new(Mode::Web)?;
+    ShowWindow(ui.page, SW_HIDE);
+    SendMessageW(
+        ui.query,
+        EM_SETCUEBANNER,
+        1,
+        wide("Введите адрес сайта").as_ptr() as isize,
+    );
+    title(ui.submit, "Перейти");
+    let queue = Queue {
+        frame: ui.frame,
+        events: Default::default(),
+    };
+    let mut b = Browser {
+        ui,
+        queue,
+        tabs: vec![],
+        active: 0,
+        next: 0,
+        env: None,
+        starting: false,
+        com: false,
+        points,
+    };
+    b.tab(false);
+    ShowWindow(b.ui.frame, SW_SHOW);
+    b.ui.address_focus();
+    if let Some(url) = input {
+        b.navigate(0, url);
+    }
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        match msg.message {
+            UPDATE => loop {
+                let event = b.queue.events.borrow_mut().pop_front();
+                if let Some(e) = event {
+                    b.event(e);
+                } else {
+                    break;
+                }
+            },
+            ACTION => {
+                if let Err(e) = b.action(msg.wParam) {
+                    title(b.ui.status, &e.to_string());
+                }
+            }
+            SWITCH => b.select(msg.wParam),
+            LAYOUT => b.layout(),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let action = shortcut(msg.wParam as u16).or_else(|| {
+                    (msg.wParam == VK_RETURN as usize)
+                        .then(|| GetFocus())
+                        .and_then(|h| {
+                            if h == b.ui.edit {
+                                Some(GO)
+                            } else if h == b.ui.query {
+                                Some(SEARCH)
+                            } else {
+                                None
+                            }
+                        })
+                });
+                if let Some(action) = action {
+                    if let Err(e) = b.action(action) {
+                        title(b.ui.status, &e.to_string());
+                    }
+                    continue;
+                }
+                if IsDialogMessageW(b.ui.frame, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            _ => {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    b.tabs.clear();
+    b.env = None;
+    b.queue.events.borrow_mut().clear();
+    DeleteObject(b.ui.font);
+    let com = b.com;
+    drop(b);
+    if com {
+        CoUninitialize();
+    }
+    Ok(())
+}

@@ -34,3 +34,6 @@ pub fn address(input: &str) -> Result<Url, String> {
     };
     web_url(parsed.map_err(|_| "Проверьте адрес сайта")?)
 }
+
+#[cfg(windows)]
+pub mod chrome;

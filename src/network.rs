@@ -23,7 +23,7 @@ pub fn agent() -> Agent {
         .timeout_global(Some(Duration::from_secs(15)))
         .max_idle_connections(2)
         .max_redirects(5)
-        .user_agent("GG-Browser/0.3")
+        .user_agent(concat!("GG-Browser/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
 }

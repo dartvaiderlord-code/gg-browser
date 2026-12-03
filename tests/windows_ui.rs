@@ -98,7 +98,7 @@ fn desktop_navigation() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("gg-browser.exe");
+        .join("gg-reader.exe");
     let mut app = App(Command::new(exe)
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
@@ -167,4 +167,182 @@ fn desktop_navigation() {
     }
     wait_for(|| app.0.try_wait().unwrap());
     server.join().unwrap();
+}
+
+fn browser_exe() -> std::path::PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("gg-browser.exe")
+}
+
+unsafe fn find_window(
+    class: windows_sys::core::PCWSTR,
+    pid: Option<u32>,
+    caption: &str,
+) -> Option<HWND> {
+    unsafe {
+        let mut previous = null_mut();
+        loop {
+            let hwnd = FindWindowExW(null_mut(), previous, class, null());
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if pid.is_none_or(|pid| pid == owner) && text(hwnd).contains(caption) {
+                return Some(hwnd);
+            }
+            previous = hwnd;
+        }
+    }
+}
+
+#[test]
+fn web_home_is_lazy_and_remembers_reader() {
+    let dir = std::env::temp_dir().join(format!("gg-startup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut web = App(Command::new(browser_exe())
+        .env("LOCALAPPDATA", &dir)
+        .spawn()
+        .unwrap());
+    unsafe {
+        let frame = wait_for(|| find_window(w!("GGWebWindow"), Some(web.0.id()), "Новая вкладка"));
+        SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
+        wait_for(|| {
+            (SendMessageW(
+                GetDlgItem(frame, 19),
+                windows_sys::Win32::UI::Controls::TCM_GETITEMCOUNT,
+                0,
+                0,
+            ) == 2)
+                .then_some(())
+        });
+        assert!(!dir.join("GG Browser/WebView2").exists());
+        PostMessageW(
+            frame,
+            gg_browser::chrome::ACTION,
+            gg_browser::chrome::READER_MODE,
+            0,
+        );
+        let reader = wait_for(|| reader_child(web.0.id()));
+        wait_for(|| {
+            (std::fs::read_to_string(dir.join("GG Browser/mode"))
+                .ok()
+                .as_deref()
+                == Some("reader"))
+            .then_some(())
+        });
+        PostMessageW(reader, WM_CLOSE, 0, 0);
+        PostMessageW(frame, WM_CLOSE, 0, 0);
+        wait_for(|| web.0.try_wait().unwrap());
+        wait_for(|| (IsWindow(reader) == 0).then_some(()));
+        let mut launcher = App(Command::new(browser_exe())
+            .env("LOCALAPPDATA", &dir)
+            .spawn()
+            .unwrap());
+        let reader = wait_for(|| reader_child(launcher.0.id()));
+        assert!(wait_for(|| launcher.0.try_wait().unwrap()).success());
+        assert!(!dir.join("GG Browser/WebView2").exists());
+        PostMessageW(reader, WM_CLOSE, 0, 0);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+unsafe fn reader_child(parent: u32) -> Option<HWND> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::*,
+    };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            if entry.th32ParentProcessID == parent {
+                found = find_window(
+                    w!("GGReaderWindow"),
+                    Some(entry.th32ProcessID),
+                    "Начальная страница",
+                );
+                if found.is_some() {
+                    break;
+                }
+            }
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        found
+    }
+}
+#[test]
+#[ignore = "requires Microsoft Edge WebView2 Runtime; executed on native Windows CI"]
+fn webview2_navigation() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else {
+                break;
+            };
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            for line in reader.lines() {
+                if line.unwrap_or_default().is_empty() {
+                    break;
+                }
+            }
+            let html = r#"<style>#grid{display:grid}</style><div id=grid></div><canvas id=c></canvas><script>
+                if(getComputedStyle(grid).display==='grid' && c.getContext('2d')) document.title='Native WebView2 ready';
+                </script>"#;
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("gg-web-runtime-{}", std::process::id()));
+    let mut app = App(Command::new(browser_exe())
+        .arg("--web")
+        .env("LOCALAPPDATA", &dir)
+        .spawn()
+        .unwrap());
+    unsafe {
+        let frame = wait_for(|| find_window(w!("GGWebWindow"), Some(app.0.id()), "Новая вкладка"));
+        let edit = GetDlgItem(frame, 7);
+        let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+        SendMessageW(edit, WM_SETTEXT, 0, url.as_ptr() as LPARAM);
+        SendMessageW(GetDlgItem(frame, 5), BM_CLICK, 0, 0);
+        let until = Instant::now() + Duration::from_secs(90);
+        while !text(frame).contains("Native WebView2 ready") {
+            assert!(
+                Instant::now() < until,
+                "WebView2 navigation timed out: {}",
+                text(GetDlgItem(frame, 9))
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(dir.join("GG Browser/WebView2").exists());
+        SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
+        wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
+        SendMessageW(GetDlgItem(frame, 17), BM_CLICK, 0, 0);
+        wait_for(|| text(frame).contains("Native WebView2 ready").then_some(()));
+        PostMessageW(frame, WM_CLOSE, 0, 0);
+    }
+    wait_for(|| app.0.try_wait().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
 }

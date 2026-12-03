@@ -1,6 +1,6 @@
 [package]
 name = "gg-browser"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.93"
 description = "A lightweight native Windows browser for reading the text web"
@@ -19,6 +19,8 @@ boa_runtime = { version = "0.22.0", default-features = false, features = ["url",
 boa_gc = "0.22.0"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = ["Win32_System_Com"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse",
@@ -35,7 +37,7 @@ panic = "abort"
 flate2 = "1"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

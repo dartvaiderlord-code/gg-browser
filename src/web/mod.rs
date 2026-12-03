@@ -70,6 +70,21 @@ struct View {
     controller: ICoreWebView2Controller,
     core: ICoreWebView2,
 }
+impl View {
+    unsafe fn visible(&self, visible: bool) -> WinResult<()> {
+        self.controller.SetIsVisible(visible)?;
+        if let Ok(view) = self.core.cast::<ICoreWebView2_19>() {
+            let level = if visible {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            };
+            // Older runtimes still support visibility and normal background throttling.
+            let _ = view.SetMemoryUsageTargetLevel(level);
+        }
+        Ok(())
+    }
+}
 impl Drop for View {
     fn drop(&mut self) {
         unsafe {
@@ -137,7 +152,7 @@ impl Browser {
             old.draft = (draft != old.url).then_some(draft);
             old.home_input = value(self.ui.query);
             if let Some(v) = &old.view {
-                let _ = v.controller.SetIsVisible(false);
+                let _ = v.visible(false);
             }
         }
         self.active = i;
@@ -168,7 +183,7 @@ impl Browser {
         ShowWindow(self.ui.submit, if home { SW_SHOW } else { SW_HIDE });
         self.layout();
         if let Some(v) = &t.view {
-            let _ = v.controller.SetIsVisible(true);
+            let _ = v.visible(true);
         }
         self.navigation();
     }
@@ -205,6 +220,13 @@ impl Browser {
     unsafe fn close(&mut self, i: usize) {
         let active_id = self.tabs[self.active].id;
         self.tabs.remove(i);
+        if self
+            .tabs
+            .iter()
+            .all(|t| t.view.is_none() && t.pending.is_none() && !t.creating)
+        {
+            self.env = None;
+        }
         SendMessageW(self.ui.tabs, TCM_DELETEITEM, i, 0);
         if self.tabs.is_empty() {
             self.active = 0;
@@ -326,6 +348,9 @@ impl Browser {
         match event {
             Event::Environment(Ok(env)) => {
                 self.starting = false;
+                if !self.tabs.iter().any(|t| t.pending.is_some()) {
+                    return;
+                }
                 self.env = Some(env);
                 for i in 0..self.tabs.len() {
                     if self.tabs[i].pending.is_some() {
@@ -348,7 +373,7 @@ impl Browser {
                         controller: ctrl,
                         core,
                     };
-                    view.controller.SetIsVisible(false)?;
+                    view.visible(false)?;
                     view.controller.SetZoomFactor(self.points as f64 / 13.)?;
                     install(&view, self.env.as_ref().unwrap(), id, &self.queue)?;
                     match self.tabs[i].pending.take() {

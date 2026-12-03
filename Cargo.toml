@@ -41,3 +41,6 @@ windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+[build-dependencies]
+embed-manifest = "1.5.1"

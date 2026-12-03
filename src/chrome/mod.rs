@@ -215,10 +215,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         return;
     }
 
-    let brand = id == BRAND || id == GO;
+    let brand = id == BRAND || id == SEARCH;
     let bg = if brand {
         p.accent
-    } else if item.itemState & ODS_SELECTED != 0 {
+    } else if id == MODE_MENU || item.itemState & ODS_SELECTED != 0 {
         p.paper
     } else {
         p.rail
@@ -245,8 +245,49 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     if id == BRAND && THEME.get() == Theme::Pirate {
         let size = rect.bottom - rect.top - 6;
         pirate::flag(dc, (rect.right - size) / 2, 3, size);
+    } else if matches!(id, RELOAD | GO) {
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let r = ((rect.bottom - rect.top) * 7 / 32).max(4);
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(dc, p.ink);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        if id == RELOAD {
+            Arc(
+                dc,
+                x - r,
+                y - r,
+                x + r + 1,
+                y + r + 1,
+                x + r,
+                y - r,
+                x + r,
+                y,
+            );
+            MoveToEx(dc, x + r, y - r - 1, null_mut());
+            LineTo(dc, x + r, y - r / 3);
+            LineTo(dc, x + r / 3, y - r / 3);
+        } else {
+            MoveToEx(dc, x - r, y, null_mut());
+            LineTo(dc, x + r, y);
+            MoveToEx(dc, x, y - r, null_mut());
+            LineTo(dc, x + r, y);
+            LineTo(dc, x, y + r);
+        }
     } else {
-        let text = wide(&value(item.hwndItem));
+        let label = value(item.hwndItem);
+        let text = wide(label.trim_end_matches(" ▾"));
+        if id == MODE_MENU {
+            let h = rect.bottom - rect.top;
+            let x = rect.right - h / 2;
+            let y = (rect.top + rect.bottom) / 2;
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCPenColor(dc, p.accent);
+            MoveToEx(dc, x - 3, y - 1, null_mut());
+            LineTo(dc, x, y + 2);
+            LineTo(dc, x + 4, y - 2);
+            rect.right -= h / 2;
+        }
         DrawTextW(
             dc,
             text.as_ptr(),
@@ -268,7 +309,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             PostMessageW(hwnd, ACTION, wp & 0xffff, 0);
             0
         }
-        WM_SIZE => {
+        WM_SIZE | WM_MOVE => {
             PostMessageW(hwnd, LAYOUT, 0, 0);
             0
         }
@@ -289,6 +330,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
             let p = Palette::current();
+            FillRect(dc, &rect, brush(dc, p.paper));
+            let h = rect.bottom;
+            let scale = GetDpiForWindow(hwnd).max(96) as i32;
+            rect.bottom = 84 * scale / 96;
+            FillRect(dc, &rect, brush(dc, p.rail));
+            rect.top = h - 30 * scale / 96;
+            rect.bottom = h;
             FillRect(dc, &rect, brush(dc, p.rail));
             let edit = GetDlgItem(hwnd, 7);
             if !edit.is_null() {
@@ -426,7 +474,12 @@ impl Controls {
         let tabs = child(
             WC_TABCONTROLW,
             "",
-            WS_TABSTOP | TCS_SINGLELINE | TCS_OWNERDRAWFIXED | TCS_FIXEDWIDTH,
+            WS_TABSTOP
+                | TCS_SINGLELINE
+                | TCS_OWNERDRAWFIXED
+                | TCS_FIXEDWIDTH
+                | TCS_BUTTONS
+                | TCS_FLATBUTTONS,
             TABS_ID,
         );
         let plus = child(w!("BUTTON"), "+", WS_TABSTOP | BS_OWNERDRAW as u32, NEW_TAB);
@@ -448,7 +501,12 @@ impl Controls {
             13,
             BANNER,
         );
-        let query = child(w!("EDIT"), "", WS_TABSTOP | ES_AUTOHSCROLL as u32, QUERY_ID);
+        let query = child(
+            w!("EDIT"),
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            QUERY_ID,
+        );
         let submit = child(
             w!("BUTTON"),
             "Найти",
@@ -535,7 +593,8 @@ impl Controls {
         SendMessageW(edit, EM_SETCUEBANNER, 1, w!("Введите адрес сайта") as isize);
         SendMessageW(edit, EM_SETMARGINS, 3, 8 | (8 << 16));
 
-        SendMessageW(query, EM_SETLIMITTEXT, 2048, 0);
+        SendMessageW(query, EM_SETLIMITTEXT, crate::MAX_URL, 0);
+        SendMessageW(query, EM_SETMARGINS, 3, 10 | (10 << 16));
 
         ShowWindow(banner, SW_HIDE);
         ShowWindow(query, SW_HIDE);
@@ -571,8 +630,8 @@ impl Controls {
         {
             place(self.buttons[i], s(x), s(46), s(width), s(32));
         }
-        place(self.edit, s(174), s(51), (w - s(323)).max(s(40)), s(24));
-        place(self.buttons[4], w - s(137), s(46), s(76), s(32));
+        place(self.edit, s(174), s(51), (w - s(278)).max(s(40)), s(24));
+        place(self.buttons[4], w - s(94), s(46), s(32), s(32));
         place(self.buttons[5], w - s(58), s(46), s(48), s(34));
         let tab_width = s(145);
         let count = SendMessageW(self.tabs, TCM_GETITEMCOUNT, 0, 0) as i32;

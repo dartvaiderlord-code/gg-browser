@@ -141,7 +141,7 @@ impl Strip {
     }
 }
 
-unsafe fn index(hwnd: HWND) -> Option<usize> {
+pub(super) unsafe fn index(hwnd: HWND) -> Option<usize> {
     (GetPropW(hwnd, INDEX) as usize).checked_sub(1)
 }
 

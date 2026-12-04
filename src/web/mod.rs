@@ -322,6 +322,7 @@ impl Browser {
             return;
         }
         let was_active = self.active == i;
+        let focus_was_closed = self.ui.focused_tab() == Some(i);
         let active_id = self.tabs[self.active].id;
         let closed = self.tabs.remove(i);
         if !closed.url.is_empty() {
@@ -361,6 +362,15 @@ impl Browser {
         } else {
             self.ui.tab_selected(self.active);
             self.layout();
+            if focus_was_closed {
+                if let Some(view) = &self.tabs[self.active].view {
+                    let _ = view
+                        .controller
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                } else {
+                    SetFocus(self.ui.edit);
+                }
+            }
         }
     }
     unsafe fn reorder(&mut self, from: usize, to: usize) {

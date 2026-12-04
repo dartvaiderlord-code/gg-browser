@@ -18,7 +18,11 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::*,
         UI::{
-            Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
+            Controls::*,
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
         },
     },
     core::w,
@@ -336,6 +340,53 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     }
     RestoreDC(dc, saved);
 }
+unsafe fn magnifier(dc: HDC, x: i32, y: i32, radius: i32, color: u32) {
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    SetDCPenColor(dc, color);
+    Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
+    stroke(
+        dc,
+        &[
+            (x + radius - 1, y + radius - 1),
+            (x + radius + 4, y + radius + 4),
+        ],
+    );
+}
+
+unsafe extern "system" fn edit_cue(
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    _: usize,
+    cue: usize,
+) -> isize {
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
+        let dc = GetDC(hwnd);
+        if !dc.is_null() {
+            let saved = SaveDC(dc);
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            bounds.left += 2;
+            SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as _);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, Palette::current().muted);
+            DrawTextW(
+                dc,
+                cue as _,
+                -1,
+                &mut bounds,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            RestoreDC(dc, saved);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    result
+}
+
 unsafe fn in_frame(hwnd: HWND, child: HWND) -> RECT {
     let mut r = RECT::default();
     GetWindowRect(child, &mut r);
@@ -432,7 +483,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC) {
     }
     if dial {
         let mut r = in_frame(hwnd, search);
-        r.left -= s(22);
+        r.left -= s(44);
         r.right += s(55);
         r.top -= s(12);
         r.bottom += s(12);
@@ -447,6 +498,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC) {
                 p.line
             }),
         );
+        magnifier(dc, r.left + s(22), (r.top + r.bottom) / 2, s(6), p.muted);
         if !photo && r.top > s(156) {
             let mut label = RECT {
                 left: r.left,
@@ -764,7 +816,9 @@ impl Controls {
             (search, w!("Найти в интернете")),
         ] {
             SendMessageW(control, EM_SETLIMITTEXT, crate::MAX_URL, 0);
-            SendMessageW(control, EM_SETCUEBANNER, 1, cue as isize);
+            if SendMessageW(control, EM_SETCUEBANNER, 1, cue as isize) == 0 {
+                SetWindowSubclass(control, Some(edit_cue), 1, cue as usize);
+            }
             SendMessageW(control, EM_SETMARGINS, 3, 0);
         }
         let tips = CreateWindowExW(
@@ -917,9 +971,9 @@ impl Controls {
                 };
             place(
                 self.search,
-                left + s(22),
+                left + s(44),
                 y + s(12),
-                search_width - s(77),
+                search_width - s(99),
                 s(24),
             );
             place(
@@ -957,6 +1011,9 @@ impl Controls {
 
     pub fn tab_label(&self, i: usize, label: &str, insert: bool) {
         self.strip.label(i, label, insert);
+    }
+    pub unsafe fn focused_tab(&self) -> Option<usize> {
+        tabs::index(GetFocus())
     }
     pub fn tab_removed(&self, index: usize) {
         self.strip.remove(index);

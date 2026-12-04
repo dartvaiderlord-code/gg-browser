@@ -1,9 +1,12 @@
 //! Native window controls shared by both Windows engines. HWNDs belong to the UI thread.
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 mod mode;
+pub mod options;
 mod pirate;
 mod tabs;
+use crate::settings::{Home, Settings};
 pub use mode::*;
+use options::DIAL_BASE;
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -21,19 +24,6 @@ use windows_sys::{
     },
     core::w,
 };
-
-pub const EN_LINK: u32 = 0x070b;
-
-// richedit.h uses #pragma pack(4) around ENLINK, with an already-defined NMHDR.
-#[repr(C, packed(4))]
-pub struct LinkNotice {
-    pub header: NMHDR,
-    pub message: u32,
-    pub wparam: usize,
-    pub lparam: isize,
-    pub start: i32,
-    pub end: i32,
-}
 
 pub const BRAND: usize = 1;
 pub const BACK: usize = 2;
@@ -99,7 +89,7 @@ impl Palette {
                 line: rgb(79, 69, 58),
                 muted: rgb(184, 171, 153),
                 accent: rgb(231, 181, 93),
-                link: rgb(62, 40, 14),
+                link: rgb(228, 185, 112),
             }
         } else if THEME.get() == Theme::Dark {
             Self {
@@ -110,7 +100,7 @@ impl Palette {
                 line: rgb(73, 85, 85),
                 muted: rgb(153, 172, 168),
                 accent: rgb(155, 223, 180),
-                link: rgb(13, 58, 49),
+                link: rgb(142, 214, 190),
             }
         } else {
             Self {
@@ -184,11 +174,40 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let p = Palette::current();
     let dc = item.hDC;
     let id = item.CtlID as usize;
+    if (DIAL_BASE..DIAL_BASE + 4).contains(&id) {
+        let saved = SaveDC(dc);
+        let mut r = item.rcItem;
+        FillRect(dc, &r, brush(dc, p.paper));
+        SelectObject(dc, brush(dc, p.field));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(
+            dc,
+            if item.itemState & (ODS_FOCUS | ODS_SELECTED) != 0 {
+                p.accent
+            } else {
+                p.line
+            },
+        );
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, 12, 12);
+        SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, p.ink);
+        InflateRect(&mut r, -7, 0);
+        DrawTextW(
+            dc,
+            wide(&value(item.hwndItem)).as_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        RestoreDC(dc, saved);
+        return;
+    }
     if id == BANNER {
         pirate::banner(item);
         return;
     }
-    let home = is_web_home(GetParent(item.hwndItem));
+    let home = is_start_page(GetParent(item.hwndItem));
     let primary = id == GO && home || id == SEARCH;
     let base = if home && id == GO { p.field } else { p.rail };
     let bg = if primary {
@@ -316,7 +335,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     RestoreDC(dc, saved);
 }
 
-unsafe fn is_web_home(frame: HWND) -> bool {
+unsafe fn is_start_page(frame: HWND) -> bool {
     let label = GetDlgItem(frame, HOME_LABEL as i32);
     !label.is_null() && GetWindowLongW(label, GWL_STYLE) as u32 & WS_VISIBLE != 0
 }
@@ -349,7 +368,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             let p = Palette::current();
             FillRect(dc, &rect, brush(dc, p.paper));
             let scale = GetDpiForWindow(hwnd).max(96) as i32;
-            let home = is_web_home(hwnd);
+            let home = is_start_page(hwnd);
             rect.bottom = (if home { 44 } else { 88 }) * scale / 96;
             FillRect(dc, &rect, brush(dc, p.rail));
             let edge = RECT {
@@ -402,18 +421,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             );
             brush(dc, bg) as isize
         }
+        WM_SETTINGCHANGE if wp == SPI_SETCLIENTAREAANIMATION as usize => {
+            PostMessageW(hwnd, options::OPTIONS_CHANGED, 0, 0);
+            0
+        }
         WM_NOTIFY => {
             let header = &*(lp as *const NMHDR);
             if header.idFrom == TABS_ID && header.code == TCN_SELCHANGE {
                 let index = SendMessageW(header.hwndFrom, TCM_GETCURSEL, 0, 0);
                 PostMessageW(hwnd, SWITCH, index as usize, 0);
-            }
-            if header.code == EN_LINK {
-                let notice = &*(lp as *const LinkNotice);
-                if notice.message == WM_LBUTTONUP {
-                    PostMessageW(hwnd, LINK, notice.start as usize, 0);
-                    return 1;
-                }
             }
             0
         }
@@ -426,6 +442,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
 }
 
 pub struct Controls {
+    pub settings: Settings,
+    dial: [HWND; 4],
     pub frame: HWND,
     pub mode: Mode,
     pub mode_button: HWND,
@@ -529,16 +547,23 @@ impl Controls {
             WS_TABSTOP | BS_OWNERDRAW as u32,
             MODE_MENU,
         );
-        let home_label = if mode == Mode::Web {
-            let label = child(w!("STATIC"), "Адрес сайта", 0, HOME_LABEL);
-            if label.is_null() {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            ShowWindow(label, SW_HIDE);
-            label
-        } else {
-            null_mut()
-        };
+        let settings = options::load();
+        options::apply(&settings);
+        let home_label = child(w!("STATIC"), "Адрес или поиск", 0, HOME_LABEL);
+        let dial = std::array::from_fn(|i| {
+            child(
+                w!("BUTTON"),
+                &settings.shortcuts[i].name,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                DIAL_BASE + i,
+            )
+        });
+        if home_label.is_null() || dial.iter().any(|h| h.is_null()) {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        for h in dial.into_iter().chain([home_label]) {
+            ShowWindow(h, SW_HIDE);
+        }
         let banner = child(
             w!("STATIC"),
             "Пиратский трактир — Каюта капитана",
@@ -671,7 +696,12 @@ impl Controls {
             SendMessageW(home_label, WM_SETFONT, font as usize, 0);
         }
         SendMessageW(edit, EM_SETLIMITTEXT, crate::MAX_URL, 0);
-        SendMessageW(edit, EM_SETCUEBANNER, 1, w!("Введите адрес сайта") as isize);
+        SendMessageW(
+            edit,
+            EM_SETCUEBANNER,
+            1,
+            w!("Введите адрес или поисковый запрос") as isize,
+        );
         SendMessageW(edit, EM_SETMARGINS, 3, 8 | (8 << 16));
 
         SendMessageW(query, EM_SETLIMITTEXT, crate::MAX_URL, 0);
@@ -680,7 +710,12 @@ impl Controls {
         ShowWindow(banner, SW_HIDE);
         ShowWindow(query, SW_HIDE);
         ShowWindow(submit, SW_HIDE);
+        for h in dial {
+            SendMessageW(h, WM_SETFONT, font as usize, 0);
+        }
         Ok(Self {
+            settings,
+            dial,
             frame,
             mode,
             mode_button,
@@ -700,15 +735,42 @@ impl Controls {
         })
     }
 
-    pub unsafe fn web_home(&self, home: bool) {
+    pub unsafe fn start_page(&self, home: bool) {
         ShowWindow(self.home_label, if home { SW_SHOW } else { SW_HIDE });
-        ShowWindow(self.banner, if home { SW_SHOW } else { SW_HIDE });
+        ShowWindow(
+            self.banner,
+            if home && self.settings.home == Home::Dial {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+        for (i, h) in self.dial.iter().enumerate() {
+            ShowWindow(
+                *h,
+                if home
+                    && self.settings.home == Home::Dial
+                    && !self.settings.shortcuts[i].url.is_empty()
+                {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
         for &button in &self.buttons[..4] {
             ShowWindow(button, if home { SW_HIDE } else { SW_SHOW });
         }
         InvalidateRect(self.frame, null(), 1);
     }
 
+    pub unsafe fn reload_settings(&mut self) {
+        self.settings = options::load();
+        options::apply(&self.settings);
+        for (h, shortcut) in self.dial.iter().zip(&self.settings.shortcuts) {
+            title(*h, &shortcut.name);
+        }
+    }
     pub unsafe fn layout(&self) {
         let s = |n: i32| n * self.dpi / 96;
         let mut rect = RECT::default();
@@ -730,14 +792,19 @@ impl Controls {
         place(self.plus, width + s(45), s(6), s(31), s(32));
         place(self.mode_button, w - s(140), s(7), s(91), s(29));
         place(self.buttons[MENU - 1], w - s(44), s(6), s(32), s(32));
-        let home = is_web_home(self.frame);
+        let home = is_start_page(self.frame);
         let search = self.mode == Mode::Reader
             && GetWindowLongW(self.query, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         let hero = GetWindowLongW(self.banner, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         let top = if home {
             let width = (w - s(80)).min(s(576));
             let left = (w - width) / 2;
-            let y = ((h - s(175)) / 2).max(s(55));
+            let y = ((h - s(if self.settings.home == Home::Dial {
+                228
+            } else {
+                175
+            })) / 2)
+                .max(s(47));
             place(self.banner, left, y, width, s(62));
             place(self.home_label, left, y + s(80), width, s(21));
             place(self.edit, left + s(14), y + s(118), width - s(74), s(24));
@@ -748,6 +815,21 @@ impl Controls {
                 s(33),
                 s(32),
             );
+            let count = self
+                .settings
+                .shortcuts
+                .iter()
+                .filter(|s| !s.url.is_empty())
+                .count()
+                .max(1) as i32;
+            let tile = (width - s(8) * (count - 1)) / count;
+            let mut x = left;
+            for (i, h) in self.dial.iter().enumerate() {
+                if !self.settings.shortcuts[i].url.is_empty() {
+                    place(*h, x, y + s(169), tile, s(39));
+                    x += tile + s(8);
+                }
+            }
             44
         } else {
             for (i, x) in [12, 50, 86, 122].into_iter().enumerate() {
@@ -813,6 +895,8 @@ impl Controls {
 
     pub unsafe fn menu(&self, points: i32) {
         let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, options::OPTIONS, w!("Настройки…"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         for (id, label, flags) in [
             (
                 PIRATE,

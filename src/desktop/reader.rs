@@ -1,6 +1,6 @@
 //! Minimal Windows SDK Rich Edit bindings missing from windows-sys.
 #![allow(unsafe_op_in_unsafe_fn)]
-use super::{Palette, THEME, Theme, wide};
+use super::{Palette, wide};
 use gg_browser::document::{Document, Style};
 use std::ptr::null;
 use windows_sys::Win32::{
@@ -40,7 +40,6 @@ struct CharFormat {
 
 pub unsafe fn init(hwnd: HWND) {
     SendMessageW(hwnd, WM_USER + 53, 0, 600_000); // EM_EXLIMITTEXT
-    SendMessageW(hwnd, WM_USER + 69, 0, 0x04000000); // EM_SETEVENTMASK, ENM_LINK
 }
 
 pub unsafe fn select(hwnd: HWND, start: i32, end: i32) {
@@ -88,16 +87,12 @@ pub unsafe fn render(hwnd: HWND, doc: &Document, p: Palette, points: i32, retain
             SendMessageW(hwnd, WM_USER + 68, 1, &fmt as *const _ as isize);
         }
     }
-    // Some Rich Edit implementations force system blue on CFE_LINK runs.
-    // Use a pale highlight in dark mode for contrast on both renderers.
-    fmt.mask = 0x4400_0024;
-    fmt.background = if THEME.get() != Theme::Light {
-        p.accent
-    } else {
-        p.paper
-    };
+    // CFE_LINK overrides the foreground in several Rich Edit implementations.
+    // Use the document's hit ranges for activation and style the text normally.
+    fmt.mask = 0x4000_0004; // CFM_COLOR | CFM_UNDERLINE
     fmt.color = p.link;
-    fmt.effects = 0x24;
+    fmt.effects = 4;
+    super::context::set_links(doc);
     for span in &doc.spans {
         if matches!(span.style, Style::Link(_) | Style::Action(..)) {
             select(hwnd, span.start, span.end);

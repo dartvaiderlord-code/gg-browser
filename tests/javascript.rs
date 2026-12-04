@@ -27,7 +27,7 @@ impl Worker {
         Self(child, stdout)
     }
     fn send(&mut self, command: Value) -> Value {
-        writeln!(self.0.stdin.as_mut().unwrap(), "{command}").unwrap();
+        writeln!(self.0.stdin.as_mut().unwrap(), "{}", json!([true, command])).unwrap();
         let mut line = String::new();
         self.1.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).expect("worker reply");

@@ -1,5 +1,41 @@
 //! Context actions for the reader, address bar and search form.
 use super::*;
+use std::cell::{Cell, RefCell};
+thread_local! {
+    static LINKS:RefCell<Vec<(i32,i32)>>=const{RefCell::new(Vec::new())};
+    static PRESSED:Cell<Option<(i32,i32)>>=const{Cell::new(None)};
+}
+pub(super) fn set_links(doc: &Document) {
+    LINKS.with_borrow_mut(|ranges| {
+        ranges.clear();
+        ranges.extend(
+            doc.spans
+                .iter()
+                .filter(|s| matches!(s.style, Style::Link(_) | Style::Action(..)))
+                .map(|s| (s.start, s.end)),
+        );
+        ranges.sort_unstable();
+        let mut used = 0;
+        for i in 0..ranges.len() {
+            let (start, end) = ranges[i];
+            if used > 0 && ranges[used - 1].1 > start {
+                ranges[used - 1].1 = ranges[used - 1].1.max(end);
+            } else {
+                ranges[used] = (start, end);
+                used += 1;
+            }
+        }
+        ranges.truncate(used);
+    });
+    PRESSED.set(None);
+}
+unsafe fn link_range(hwnd: HWND, pt: POINT) -> Option<(i32, i32)> {
+    let pos = character(hwnd, pt)?;
+    LINKS.with_borrow(|ranges| {
+        let i = ranges.partition_point(|r| r.1 <= pos);
+        ranges.get(i).copied().filter(|r| r.0 <= pos)
+    })
+}
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
 pub(super) unsafe fn install(child: HWND, parent: HWND) -> Result<(), String> {
@@ -53,6 +89,41 @@ unsafe extern "system" fn callback(
     parent: usize,
 ) -> isize {
     match msg {
+        WM_SETCURSOR if GetDlgCtrlID(hwnd) == 8 && lp as u16 == HTCLIENT as u16 => {
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt);
+            ScreenToClient(hwnd, &mut pt);
+            if link_range(hwnd, pt).is_some() {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                return 1;
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONDOWN if GetDlgCtrlID(hwnd) == 8 => {
+            PRESSED.set(link_range(hwnd, point(lp)));
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONUP if GetDlgCtrlID(hwnd) == 8 => {
+            let pressed = PRESSED.take();
+            let res = DefSubclassProc(hwnd, msg, wp, lp);
+            if let Some(range) = pressed
+                && link_range(hwnd, point(lp)) == Some(range)
+            {
+                let (mut a, mut b) = (0u32, 0u32);
+                SendMessageW(
+                    hwnd,
+                    EM_GETSEL,
+                    &mut a as *mut _ as usize,
+                    &mut b as *mut _ as isize,
+                );
+                if a == b
+                    && let Some(pos) = character(hwnd, point(lp))
+                {
+                    PostMessageW(parent as HWND, LINK, pos as usize, 0);
+                }
+            }
+            res
+        }
         WM_COPY if GetDlgCtrlID(hwnd) == 8 => {
             if !copy_selection(hwnd, parent as HWND) {
                 title(GetDlgItem(parent as HWND, 9), "Буфер обмена недоступен");

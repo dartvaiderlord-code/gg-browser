@@ -27,21 +27,10 @@ use windows_sys::{
 };
 
 fn home() -> Document {
-    document::html(
-        if THEME.get() == Theme::Pirate {
-            r#"<title>Начальная страница</title><p>Введите адрес сайта или откройте новую вкладку.</p><h2>Порты захода</h2><p><a href="https://www.google.com/">Google</a> · <a href="https://ya.ru/">Яндекс</a> · <a href="https://ru.wikipedia.org/">Википедия</a></p>"#
-        } else {
-            r#"<title>Начальная страница</title><h1>GG Browser</h1>
-        <p>Введите адрес в строку сверху или выберите сайт для чтения.</p>
-        <h2>Открыть сайт</h2>
-        <p><a href="https://ru.wikipedia.org/wiki/Заглавная_страница">Википедия</a></p>
-        <p><a href="https://doc.rust-lang.org/book/">The Rust Programming Language</a></p>
-        <p><a href="https://news.ycombinator.com/">Hacker News</a></p>
-        <h2>Управление</h2><p>Ctrl + L — адресная строка. Alt + ← и Alt + → — история.
-        В меню «Вид» можно изменить тему и размер текста.</p>"#
-        },
-        &address("example.org").unwrap(),
-    )
+    Document {
+        title: "Начальная страница".into(),
+        ..Default::default()
+    }
 }
 
 type Load = (
@@ -148,7 +137,8 @@ impl Browser {
         self.display();
     }
     unsafe fn close_tab(&mut self) {
-        if self.tabs.len() == 1 {
+        let last = self.tabs.len() == 1;
+        if last {
             self.create_tab(true);
         }
         let closed = self.tabs.remove(self.active);
@@ -157,17 +147,15 @@ impl Browser {
         SendMessageW(self.ui.tabs, TCM_DELETEITEM, self.active, 0);
         self.active = self.active.min(self.tabs.len() - 1);
         self.display();
+        if last && let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
+            self.navigate(Navigation::Visit, url);
+        }
     }
     unsafe fn display(&mut self) {
         let tab = &self.tabs[self.active];
-        ShowWindow(
-            self.ui.banner,
-            if THEME.get() == Theme::Pirate && tab.history.current() == HOME {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
+        let start = tab.history.current() == HOME;
+        self.ui.start_page(start);
+        ShowWindow(self.ui.page, if start { SW_HIDE } else { SW_SHOW });
         SendMessageW(self.ui.tabs, TCM_SETCURSEL, self.active, 0);
         title(self.ui.query, &tab.query);
         let visible = if let Some(f) = &tab.doc.search {
@@ -184,14 +172,23 @@ impl Browser {
         ShowWindow(self.ui.query, visible);
         ShowWindow(self.ui.submit, visible);
         self.ui.layout();
-        reader::render(
-            self.ui.page,
-            &tab.doc,
-            Palette::current(),
-            self.points,
-            false,
+        if !start {
+            reader::render(
+                self.ui.page,
+                &tab.doc,
+                Palette::current(),
+                self.points,
+                false,
+            );
+        }
+        title(
+            self.ui.edit,
+            if tab.address_draft == HOME {
+                ""
+            } else {
+                &tab.address_draft
+            },
         );
-        title(self.ui.edit, &tab.address_draft);
         title(
             self.ui.frame,
             &format!(
@@ -370,8 +367,25 @@ impl Browser {
 
     unsafe fn action(&mut self, id: usize) {
         match id {
-            BRAND => self.navigate(Navigation::Visit, HOME.to_owned()),
-            GO => self.navigate(Navigation::Visit, value(self.ui.edit)),
+            BRAND => self.navigate(
+                Navigation::Visit,
+                self.ui.settings.start_url().unwrap_or(HOME).to_owned(),
+            ),
+            GO => match self.ui.settings.search.resolve(&value(self.ui.edit)) {
+                Ok(url) => self.navigate(Navigation::Visit, url.into()),
+                Err(e) => title(self.ui.status, &e),
+            },
+            options::OPTIONS => {
+                if let Err(e) = options::show(&self.ui) {
+                    message(&e);
+                }
+            }
+            id if (options::DIAL_BASE..options::DIAL_BASE + 4).contains(&id) => self.navigate(
+                Navigation::Visit,
+                self.ui.settings.shortcuts[id - options::DIAL_BASE]
+                    .url
+                    .clone(),
+            ),
             BACK | FORWARD | RELOAD => {
                 let action = match id {
                     BACK => Navigation::Back,
@@ -392,6 +406,9 @@ impl Browser {
             }
             NEW_TAB => {
                 self.create_tab(false);
+                if let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
+                    self.navigate(Navigation::Visit, url);
+                }
             }
             CLOSE_TAB => self.close_tab(),
             MODE_MENU => self.ui.mode_menu(),
@@ -429,16 +446,8 @@ impl Browser {
                         }
                     }
                 }
-                ShowWindow(
-                    self.ui.banner,
-                    if THEME.get() == Theme::Pirate
-                        && self.tabs[self.active].history.current() == HOME
-                    {
-                        SW_SHOW
-                    } else {
-                        SW_HIDE
-                    },
-                );
+                self.ui
+                    .start_page(self.tabs[self.active].history.current() == HOME);
                 self.ui.layout();
                 InvalidateRect(self.ui.tabs, null(), 1);
                 if save_preferences(self.points).is_err() {
@@ -671,12 +680,22 @@ pub fn run(input: Option<String>) {
         browser.display();
         ShowWindow(browser.ui.frame, SW_SHOW);
         browser.ui.address_focus();
-        if let Some(input) = input {
+        if let Some(input) = input.or_else(|| browser.ui.settings.start_url().map(str::to_owned)) {
             browser.navigate(Navigation::Visit, input);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if options::dialog_message(&msg) {
+                continue;
+            }
             match msg.message {
+                options::OPTIONS_CHANGED => {
+                    browser.ui.reload_settings();
+                    if browser.tabs[browser.active].history.current() == HOME {
+                        browser.tabs[browser.active].address_draft = value(browser.ui.edit);
+                        browser.display();
+                    }
+                }
                 SWITCH => browser.switch(msg.wParam),
                 CONTEXT => browser.context(msg.wParam as HWND, msg.lParam),
                 BACKGROUND => browser.link_in_tab(msg.wParam as i32),

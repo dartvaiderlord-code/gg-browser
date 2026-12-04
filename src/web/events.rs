@@ -41,6 +41,7 @@ pub(super) unsafe fn install(
 ) -> WinResult<()> {
     let core = &view.core;
     let mut token = 0;
+    install_ad_filter(core, env)?;
     let q = queue.clone();
     core.add_DocumentTitleChanged(
         &DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
@@ -235,4 +236,48 @@ unsafe fn context_menu(
         items.InsertValueAtIndex(index, &item)?;
     }
     Ok(())
+}
+
+unsafe fn install_ad_filter(core: &ICoreWebView2, env: &ICoreWebView2Environment) -> WinResult<()> {
+    // Let WebView2 discard unrelated URLs before dispatching to the UI thread.
+    let all_sources = core.cast::<ICoreWebView2_22>().ok();
+    for host in gg_browser::adblock::HOSTS {
+        let pattern = wide(&format!("*://*{host}*"));
+        if let Some(view) = &all_sources {
+            view.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                PCWSTR(pattern.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?;
+        } else {
+            core.AddWebResourceRequestedFilter(
+                PCWSTR(pattern.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            )?;
+        }
+    }
+    let env = env.clone();
+    let mut token = 0;
+    core.add_WebResourceRequested(
+        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            if !gg_browser::adblock::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            if let Some(args) = args {
+                let request = args.Request()?;
+                let uri = read(|out| request.Uri(out))?;
+                if url::Url::parse(&uri).is_ok_and(|url| gg_browser::adblock::blocked(&url)) {
+                    let blocked = env.CreateWebResourceResponse(
+                        None,
+                        403,
+                        windows::core::w!("Blocked by GG Browser"),
+                        windows::core::w!("Cache-Control: no-store"),
+                    )?;
+                    args.SetResponse(&blocked)?;
+                }
+            }
+            Ok(())
+        })),
+        &mut token,
+    )
 }

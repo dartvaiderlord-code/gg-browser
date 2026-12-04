@@ -167,6 +167,9 @@ pub(crate) fn get(
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut redirects = 0;
     let response = loop {
+        if crate::adblock::blocked(&location) {
+            return Err("Запрос заблокирован фильтром рекламы".into());
+        }
         let remaining = deadline
             .checked_duration_since(std::time::Instant::now())
             .ok_or("Время запроса истекло")?;

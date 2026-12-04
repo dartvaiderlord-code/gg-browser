@@ -138,7 +138,13 @@ impl Session {
     }
     fn request(&mut self, req: Request) -> Result<Snapshot, String> {
         self.commands
-            .send(serde_json::to_vec(&req).map_err(|e| e.to_string())?)
+            .send(
+                serde_json::to_vec(&(
+                    crate::adblock::ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+                    req,
+                ))
+                .map_err(|e| e.to_string())?,
+            )
             .map_err(|_| "процесс скриптов закрыт")?;
         let snapshot = self
             .replies
@@ -160,7 +166,11 @@ pub fn worker_main() -> ExitCode {
     let mut out = std::io::stdout().lock();
     let mut page = None;
     while let Ok(message) = read_message(&mut input) {
-        let response = match serde_json::from_slice(&message) {
+        let command = serde_json::from_slice::<(bool, Request)>(&message).map(|(ads, command)| {
+            crate::adblock::ENABLED.store(ads, std::sync::atomic::Ordering::Relaxed);
+            command
+        });
+        let response = match command {
             Ok(Request::Open { url, html }) if page.is_none() => engine::Realm::open(url, html)
                 .and_then(|mut realm| {
                     let snap = realm.snapshot(false)?;

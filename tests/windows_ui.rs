@@ -28,6 +28,7 @@ impl Drop for App {
     }
 }
 
+#[track_caller]
 fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -308,35 +309,61 @@ unsafe fn reader_child(parent: u32) -> Option<HWND> {
 #[test]
 #[ignore = "requires Microsoft Edge WebView2 Runtime; executed on native Windows CI"]
 fn webview2_navigation() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let url = format!(
+        "http://gg-browser.test:{}/",
+        listener.local_addr().unwrap().port()
+    );
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
     thread::spawn(move || {
-        for socket in listener.incoming() {
-            let Ok(mut socket) = socket else {
-                break;
-            };
-            let mut reader = BufReader::new(&socket);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            for line in reader.lines() {
-                if line.unwrap_or_default().is_empty() {
-                    break;
+        for socket in listener.incoming().flatten() {
+            let observed = observed.clone();
+            thread::spawn(move || {
+                let mut socket = socket;
+                let mut lines = BufReader::new(&socket).lines();
+                let Some(Ok(request)) = lines.next() else {
+                    return;
+                };
+                for line in lines {
+                    if line.unwrap_or_default().is_empty() {
+                        break;
+                    }
                 }
-            }
-            let html = r#"<style>#grid{display:grid}</style><div id=grid></div><canvas id=c></canvas><script>
-                if(getComputedStyle(grid).display==='grid' && c.getContext('2d')) document.title='Native WebView2 ready';
-                </script>"#;
-            let _ = write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                html.len()
-            );
+                let (mime, body) = if request.starts_with("GET /ad.js ") {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    ("text/javascript", "window.adAssetRan=true")
+                } else {
+                    (
+                        "text/html",
+                        r#"<style>#grid{display:grid}</style><div id=grid></div><canvas id=c></canvas><script>
+                    if (getComputedStyle(grid).display==='grid' && c.getContext('2d')) {
+                        const ad = document.createElement('script');
+                        ad.onload = () => document.title = window.adAssetRan ? 'Ad allowed' : 'Missing script';
+                        ad.onerror = () => document.title = 'Ad blocked';
+                        ad.src = 'http://ads.ad-delivery.net:' + location.port + '/ad.js';
+                        document.head.append(ad);
+                    }
+                    </script>"#,
+                    )
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
         }
     });
     let dir = std::env::temp_dir().join(format!("gg-web-runtime-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     let mut app = App(Command::new(browser_exe())
+        .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", r#"--no-proxy-server --host-resolver-rules="MAP gg-browser.test 127.0.0.1, MAP ads.ad-delivery.net 127.0.0.1""#)
         .arg("--web")
         .env("LOCALAPPDATA", &dir)
         .spawn()
@@ -348,7 +375,7 @@ fn webview2_navigation() {
         SendMessageW(edit, WM_SETTEXT, 0, url.as_ptr() as LPARAM);
         SendMessageW(GetDlgItem(frame, 5), BM_CLICK, 0, 0);
         let until = Instant::now() + Duration::from_secs(90);
-        while !text(frame).contains("Native WebView2 ready") {
+        while !text(frame).contains("Ad blocked") {
             assert!(
                 Instant::now() < until,
                 "WebView2 navigation timed out: {}",
@@ -356,13 +383,129 @@ fn webview2_navigation() {
             );
             thread::sleep(Duration::from_millis(100));
         }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
         assert!(dir.join("GG Browser/WebView2").exists());
+        PostMessageW(
+            frame,
+            gg_browser::chrome::ACTION,
+            gg_browser::chrome::options::OPTIONS,
+            0,
+        );
+        let dialog =
+            wait_for(|| find_window(w!("GGBrowserSettings"), Some(app.0.id()), "Настройки"));
+        SendMessageW(GetDlgItem(dialog, 104), BM_CLICK, 0, 0);
+        SendMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
+        SendMessageW(GetDlgItem(frame, 4), BM_CLICK, 0, 0);
+        wait_for(|| text(frame).contains("Ad allowed").then_some(()));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
         SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
         wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
         SendMessageW(GetDlgItem(frame, 17), BM_CLICK, 0, 0);
-        wait_for(|| text(frame).contains("Native WebView2 ready").then_some(()));
+        wait_for(|| text(frame).contains("Ad allowed").then_some(()));
         PostMessageW(frame, WM_CLOSE, 0, 0);
     }
     wait_for(|| app.0.try_wait().unwrap());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn settings_shortcuts_reader_links_and_restart() {
+    use gg_browser::{
+        chrome::options,
+        settings::{Home, Search, Settings},
+    };
+    use std::fs;
+    use windows_sys::Win32::UI::{Controls::TCM_GETITEMCOUNT, HiDpi::GetDpiForWindow};
+    let dir = std::env::temp_dir().join(format!("gg-browser-settings-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut socket) = conn else {
+                break;
+            };
+            let mut reader = BufReader::new(&socket);
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            for line in reader.lines() {
+                if line.unwrap_or_default().is_empty() {
+                    break;
+                }
+            }
+            let html = if first.starts_with("GET /next ") {
+                "<title>Second fixture</title><p>Second</p>"
+            } else {
+                "<title>Shortcut fixture</title><p><a href='/next'>Follow this link</a></p>"
+            };
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+        }
+    });
+    let launch = || {
+        App(Command::new(browser_exe().with_file_name("gg-reader.exe"))
+            .env("LOCALAPPDATA", &dir)
+            .env("no_proxy", "127.0.0.1")
+            .spawn()
+            .unwrap())
+    };
+    let mut app = launch();
+    unsafe {
+        let frame = wait_for(|| find_window(w!("GGReaderWindow"), Some(app.0.id()), "Начальная"));
+        let settings = || {
+            PostMessageW(frame, gg_browser::chrome::ACTION, options::OPTIONS, 0);
+            wait_for(|| find_window(w!("GGBrowserSettings"), Some(app.0.id()), "Настройки"))
+        };
+        let dialog = settings();
+        let set = |h, text: &str| {
+            let v: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            SendMessageW(h, WM_SETTEXT, 0, v.as_ptr() as isize);
+        };
+        set(GetDlgItem(dialog, 110), "Local site");
+        set(GetDlgItem(dialog, 111), &url);
+        SendMessageW(GetDlgItem(dialog, 103), CB_SETCURSEL, 2, 0);
+        SendMessageW(GetDlgItem(dialog, 104), BM_CLICK, 0, 0);
+        SendMessageW(GetDlgItem(dialog, 105), BM_CLICK, 0, 0);
+        SendMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
+        let tile = GetDlgItem(frame, options::DIAL_BASE as i32);
+        wait_for(|| (text(tile) == "Local site" && IsWindowVisible(tile) != 0).then_some(()));
+        let path = dir.join("GG Browser/browser.json");
+        let cfg = Settings::read(&path);
+        assert!(cfg.search == Search::DuckDuckGo && !cfg.block_ads && !cfg.animations);
+        SendMessageW(tile, BM_CLICK, 0, 0);
+        wait_for(|| text(frame).contains("Shortcut fixture").then_some(()));
+        let page = GetDlgItem(frame, 8);
+        let mut r = Default::default();
+        GetClientRect(page, &mut r);
+        let scale = GetDpiForWindow(page) as i32;
+        let x = ((r.right - 790 * scale / 96) / 2).max(24 * scale / 96) + 35 * scale / 96;
+        let y = 37 * scale / 96;
+        let pos = (x | (y << 16)) as isize;
+        SendMessageW(page, WM_MBUTTONDOWN, 0, pos);
+        SendMessageW(page, WM_MBUTTONUP, 0, pos);
+        wait_for(|| {
+            (SendMessageW(GetDlgItem(frame, 19), TCM_GETITEMCOUNT, 0, 0) == 2).then_some(())
+        });
+        SendMessageW(page, WM_LBUTTONDOWN, 1, pos);
+        SendMessageW(page, WM_LBUTTONUP, 0, pos);
+        wait_for(|| text(frame).contains("Second fixture").then_some(()));
+        let dialog = settings();
+        SendMessageW(GetDlgItem(dialog, 101), CB_SETCURSEL, 2, 0);
+        set(GetDlgItem(dialog, 102), &url);
+        SendMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
+        wait_for(|| (Settings::read(&path).home == Home::Site).then_some(()));
+        PostMessageW(frame, WM_CLOSE, 0, 0);
+        wait_for(|| app.0.try_wait().unwrap());
+        let mut next = launch();
+        let frame =
+            wait_for(|| find_window(w!("GGReaderWindow"), Some(next.0.id()), "Shortcut fixture"));
+        PostMessageW(frame, WM_CLOSE, 0, 0);
+        wait_for(|| next.0.try_wait().unwrap());
+    }
+    let _ = fs::remove_dir_all(dir);
 }

@@ -167,7 +167,7 @@ impl Browser {
         title(self.ui.edit, t.draft.as_deref().unwrap_or(&t.url));
         title(self.ui.frame, &format!("{} — GG Browser", t.title));
         self.feedback(&t.status);
-        self.ui.web_home(home);
+        self.ui.start_page(home);
         self.layout();
         if let Some(v) = &t.view {
             let _ = v.visible(true);
@@ -224,7 +224,10 @@ impl Browser {
         SendMessageW(self.ui.tabs, TCM_DELETEITEM, i, 0);
         if self.tabs.is_empty() {
             self.active = 0;
-            self.tab(false);
+            let i = self.tab(false);
+            if let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
+                self.navigate(i, url);
+            }
             return;
         }
         self.active = self
@@ -451,16 +454,36 @@ impl Browser {
     unsafe fn action(&mut self, action: usize) -> WinResult<()> {
         let i = self.active;
         match action {
-            GO => self.navigate(i, value(self.ui.edit)),
+            GO => match self.ui.settings.search.resolve(&value(self.ui.edit)) {
+                Ok(url) => self.navigate(i, url.into()),
+                Err(e) => self.feedback(&e),
+            },
+            options::OPTIONS => {
+                if let Err(e) = options::show(&self.ui) {
+                    message(&e);
+                }
+            }
+            id if (options::DIAL_BASE..options::DIAL_BASE + 4).contains(&id) => self.navigate(
+                i,
+                self.ui.settings.shortcuts[id - options::DIAL_BASE]
+                    .url
+                    .clone(),
+            ),
             RELOAD if self.tabs[i].view.is_none() && !self.tabs[i].url.is_empty() => {
                 self.navigate(i, self.tabs[i].url.clone())
             }
             NEW_TAB => {
-                self.tab(false);
+                let i = self.tab(false);
+                if let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
+                    self.navigate(i, url);
+                }
             }
             CLOSE_TAB => self.close(i),
             BRAND => {
-                self.tab(false);
+                let i = self.tab(false);
+                if let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
+                    self.navigate(i, url);
+                }
             }
             NEXT_TAB | PREV_TAB => {
                 let n = self.tabs.len();
@@ -535,12 +558,22 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
     b.tab(false);
     ShowWindow(b.ui.frame, SW_SHOW);
     b.ui.address_focus();
-    if let Some(url) = input {
+    if let Some(url) = input.or_else(|| b.ui.settings.start_url().map(str::to_owned)) {
         b.navigate(0, url);
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if options::dialog_message(&msg) {
+            continue;
+        }
         match msg.message {
+            options::OPTIONS_CHANGED => {
+                b.ui.reload_settings();
+                if b.tabs[b.active].view.is_none() {
+                    b.tabs[b.active].draft = Some(value(b.ui.edit));
+                    b.display();
+                }
+            }
             UPDATE => loop {
                 let event = b.queue.events.borrow_mut().pop_front();
                 if let Some(e) = event {

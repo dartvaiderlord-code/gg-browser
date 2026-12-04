@@ -541,7 +541,7 @@ fn settings_shortcuts_reader_links_and_restart() {
 
 #[test]
 fn restores_background_sites_without_creating_webview() {
-    use gg_browser::chrome::{ACTION, MORE_TILES, RESTORE_SESSION};
+    use gg_browser::chrome::{ACTION, RESTORE_SESSION, options::DIAL_BASE};
     let dir = std::env::temp_dir().join(format!("gg-comfort-{}", std::process::id()));
     let profile = dir.join("GG Browser");
     let _ = std::fs::remove_dir_all(&dir);
@@ -559,6 +559,19 @@ fn restores_background_sites_without_creating_webview() {
         )
         .unwrap();
     }
+    // One red pixel in an uncompressed 24-bit BMP with a four-byte scanline.
+    let mut bmp = vec![0u8; 58];
+    bmp[..2].copy_from_slice(b"BM");
+    for (offset, n) in [(2, 58u32), (10, 54), (14, 40), (18, 1), (22, 1)] {
+        bmp[offset..offset + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    bmp[26] = 1;
+    bmp[28] = 24;
+    bmp[56] = 255;
+    let photo = dir.join("фон.bmp");
+    std::fs::write(&photo, bmp).unwrap();
+    let wallpaper = profile.join("dial-background.json");
+    std::fs::write(&wallpaper, serde_json::to_vec(&photo).unwrap()).unwrap();
     let mut app = App(Command::new(browser_exe())
         .arg("--web")
         .env("LOCALAPPDATA", &dir)
@@ -575,10 +588,31 @@ fn restores_background_sites_without_creating_webview() {
             ),
             2
         );
-        for expected in ["Site 0", "Site 4", "Википедия"] {
-            SendMessageW(GetDlgItem(frame, MORE_TILES as i32), BM_CLICK, 0, 0);
-            wait_for(|| (text(GetDlgItem(frame, 80)) == expected).then_some(()));
+        for (slot, expected) in [
+            (0, "Википедия"),
+            (4, "Site 0"),
+            (8, "Site 4"),
+            (10, "Site 6"),
+        ] {
+            wait_for(|| {
+                let hwnd = GetDlgItem(frame, (DIAL_BASE + slot) as i32);
+                (IsWindowVisible(hwnd) != 0 && text(hwnd) == expected).then_some(())
+            });
         }
+        wait_for(|| (!GetPropW(frame, w!("GG.DialWallpaper")).is_null()).then_some(()));
+        PostMessageW(frame, ACTION, gg_browser::chrome::CLEAR_WALLPAPER, 0);
+        wait_for(|| {
+            (!wallpaper.exists() && GetPropW(frame, w!("GG.DialWallpaper")).is_null()).then_some(())
+        });
+        SetWindowPos(frame, null_mut(), 0, 0, 550, 320, SWP_NOMOVE | SWP_NOZORDER);
+        let bar = GetDlgItem(frame, 95);
+        wait_for(|| (IsWindowVisible(bar) != 0).then_some(()));
+        SendMessageW(frame, WM_VSCROLL, SB_BOTTOM as usize, bar as isize);
+        wait_for(|| {
+            (0..4)
+                .any(|i| text(GetDlgItem(frame, (DIAL_BASE + i) as i32)) == "Site 6")
+                .then_some(())
+        });
         assert!(!profile.join("WebView2").exists());
         PostMessageW(frame, ACTION, RESTORE_SESSION, 0);
         wait_for(|| (!profile.join("restore-web").exists()).then_some(()));

@@ -1,9 +1,11 @@
 //! Native window controls shared by both Windows engines. HWNDs belong to the UI thread.
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
+mod grid;
 mod mode;
 pub mod options;
 mod pirate;
 mod tabs;
+pub mod wallpaper;
 use crate::settings::{Home, Settings};
 pub use mode::*;
 use options::DIAL_BASE;
@@ -174,33 +176,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let p = Palette::current();
     let dc = item.hDC;
     let id = item.CtlID as usize;
-    if (DIAL_BASE..DIAL_BASE + 4).contains(&id) {
-        let saved = SaveDC(dc);
-        let mut r = item.rcItem;
-        FillRect(dc, &r, brush(dc, p.paper));
-        SelectObject(dc, brush(dc, p.field));
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCPenColor(
-            dc,
-            if item.itemState & (ODS_FOCUS | ODS_SELECTED) != 0 {
-                p.accent
-            } else {
-                p.line
-            },
-        );
-        RoundRect(dc, r.left, r.top, r.right, r.bottom, 12, 12);
-        SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, p.ink);
-        InflateRect(&mut r, -7, 0);
-        DrawTextW(
-            dc,
-            wide(&value(item.hwndItem)).as_ptr(),
-            -1,
-            &mut r,
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        RestoreDC(dc, saved);
+    if id >= DIAL_BASE {
+        grid::paint(item);
         return;
     }
     if id == BANNER {
@@ -357,6 +334,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             };
             0
         }
+        WM_VSCROLL if lp != 0 && GetDlgCtrlID(lp as HWND) == grid::SCROLL => {
+            grid::scroll(hwnd, (wp & 0xffff) as i32, 0);
+            0
+        }
+        WM_MOUSEWHEEL if IsWindowVisible(GetDlgItem(hwnd, grid::SCROLL)) != 0 => {
+            grid::scroll(hwnd, -1, -((wp >> 16) as i16 as i32).signum() * 2);
+            0
+        }
         WM_DRAWITEM => {
             draw_button(&*(lp as *const DRAWITEMSTRUCT));
             1
@@ -369,6 +354,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             FillRect(dc, &rect, brush(dc, p.paper));
             let scale = GetDpiForWindow(hwnd).max(96) as i32;
             let home = is_start_page(hwnd);
+            if home && GetPropW(hwnd, w!("GG.DialWallpaper")) as usize == 1 {
+                wallpaper::paint(dc, rect, 44 * scale / 96);
+            }
             rect.bottom = (if home { 44 } else { 88 }) * scale / 96;
             FillRect(dc, &rect, brush(dc, p.rail));
             let edge = RECT {
@@ -446,15 +434,16 @@ pub const SAVE_BOOKMARK: usize = 91;
 pub const SAVE_TILE: usize = 92;
 pub const REMOVE_BOOKMARK: usize = 93;
 pub const REMOVE_TILE: usize = 94;
-pub const MORE_TILES: usize = 95;
+pub const WALLPAPER: usize = 98;
+pub const CLEAR_WALLPAPER: usize = 99;
 pub const RESTORE_SESSION: usize = 97;
 pub const REOPEN: usize = 96;
 pub struct Controls {
     pub settings: Settings,
-    dial: [HWND; 4],
-    more_tiles: HWND,
+    grid: grid::Grid,
+    scroll: HWND,
     pub extra_tiles: Vec<crate::settings::Shortcut>,
-    pub dial_page: usize,
+
     pub frame: HWND,
     pub mode: Mode,
     pub mode_button: HWND,
@@ -561,22 +550,17 @@ impl Controls {
         let settings = options::load();
         options::apply(&settings);
         let home_label = child(w!("STATIC"), "Адрес или поиск", 0, HOME_LABEL);
-        let dial = std::array::from_fn(|i| {
-            child(
-                w!("BUTTON"),
-                &settings.shortcuts[i].name,
-                WS_TABSTOP | BS_OWNERDRAW as u32,
-                DIAL_BASE + i,
-            )
-        });
-        if home_label.is_null() || dial.iter().any(|h| h.is_null()) {
-            return Err(std::io::Error::last_os_error().to_string());
+        let scroll = child(
+            w!("SCROLLBAR"),
+            "",
+            WS_TABSTOP | SBS_VERT as u32,
+            grid::SCROLL as usize,
+        );
+        ShowWindow(scroll, SW_HIDE);
+        ShowWindow(home_label, SW_HIDE);
+        if mode == Mode::Web {
+            wallpaper::load();
         }
-        for h in dial.into_iter().chain([home_label]) {
-            ShowWindow(h, SW_HIDE);
-        }
-        let more_tiles = child(w!("BUTTON"), "Ещё сайты…", WS_TABSTOP, MORE_TILES);
-        ShowWindow(more_tiles, SW_HIDE);
         let banner = child(
             w!("STATIC"),
             "Пиратский трактир — Каюта капитана",
@@ -723,16 +707,11 @@ impl Controls {
         ShowWindow(banner, SW_HIDE);
         ShowWindow(query, SW_HIDE);
         ShowWindow(submit, SW_HIDE);
-        SendMessageW(more_tiles, WM_SETFONT, font as usize, 0);
-        for h in dial {
-            SendMessageW(h, WM_SETFONT, font as usize, 0);
-        }
         Ok(Self {
             settings,
-            dial,
-            more_tiles,
+            grid: grid::Grid::default(),
+            scroll,
             extra_tiles: Vec::new(),
-            dial_page: 0,
             frame,
             mode,
             mode_button,
@@ -752,58 +731,19 @@ impl Controls {
         })
     }
 
-    pub fn tiles(&self) -> &[crate::settings::Shortcut] {
-        if self.dial_page == 0 {
-            &self.settings.shortcuts
-        } else {
-            self.extra_tiles
-                .chunks(4)
-                .nth(self.dial_page - 1)
-                .unwrap_or_default()
-        }
-    }
     pub unsafe fn start_page(&self, home: bool) {
-        ShowWindow(
-            self.more_tiles,
-            if home && !self.extra_tiles.is_empty() && self.settings.home == Home::Dial {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        ShowWindow(self.home_label, if home { SW_SHOW } else { SW_HIDE });
-        ShowWindow(
-            self.banner,
-            if home && self.settings.home == Home::Dial {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        title(
-            self.more_tiles,
-            &format!(
-                "Следующая страница  →     {} / {}",
-                self.dial_page + 1,
-                self.extra_tiles.len().div_ceil(4) + 1
-            ),
-        );
-        for (i, h) in self.dial.iter().enumerate() {
-            if let Some(tile) = self.tiles().get(i) {
-                title(*h, &tile.name);
-            }
-            ShowWindow(
-                *h,
-                if home
-                    && self.settings.home == Home::Dial
-                    && self.tiles().get(i).is_some_and(|t| !t.url.is_empty())
-                {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
-            );
+        let dial = home && self.settings.home == Home::Dial;
+        if !dial {
+            self.hide_grid();
         }
+        let photo = dial && self.mode == Mode::Web && wallpaper::active();
+        if photo {
+            SetPropW(self.frame, w!("GG.DialWallpaper"), 1usize as _);
+        } else {
+            RemovePropW(self.frame, w!("GG.DialWallpaper"));
+        }
+        ShowWindow(self.home_label, if home { SW_SHOW } else { SW_HIDE });
+        ShowWindow(self.banner, if dial && !photo { SW_SHOW } else { SW_HIDE });
         for &button in &self.buttons[..4] {
             ShowWindow(button, if home { SW_HIDE } else { SW_SHOW });
         }
@@ -813,9 +753,6 @@ impl Controls {
     pub unsafe fn reload_settings(&mut self) {
         self.settings = options::load();
         options::apply(&self.settings);
-        for (h, shortcut) in self.dial.iter().zip(&self.settings.shortcuts) {
-            title(*h, &shortcut.name);
-        }
     }
     pub unsafe fn layout(&self) {
         let s = |n: i32| n * self.dpi / 96;
@@ -843,38 +780,41 @@ impl Controls {
             && GetWindowLongW(self.query, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         let hero = GetWindowLongW(self.banner, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         let top = if home {
-            let width = (w - s(80)).min(s(576));
+            let width = (w - s(96)).min(s(880));
             let left = (w - width) / 2;
-            let y = ((h - s(if self.settings.home == Home::Dial {
-                228
-            } else {
-                175
-            })) / 2)
-                .max(s(47));
-            place(self.banner, left, y, width, s(62));
-            place(self.home_label, left, y + s(80), width, s(21));
-            place(self.edit, left + s(14), y + s(118), width - s(74), s(24));
+            let dial = self.settings.home == Home::Dial;
+            let compact = h < s(430) || wallpaper::active() && self.mode == Mode::Web;
+            let y = if compact { s(57) } else { (h / 7).max(s(56)) };
+            if hero {
+                place(self.banner, left, y, width, if compact { 0 } else { s(56) });
+            }
+            let label_y = y + if compact { 0 } else { s(65) };
+            let photo = dial && self.mode == Mode::Web && wallpaper::active();
+            place(
+                self.home_label,
+                left,
+                label_y,
+                s(118),
+                if photo { 0 } else { s(21) },
+            );
+            let search_width = width.min(s(610));
+            place(
+                self.edit,
+                left + s(14),
+                label_y + s(37),
+                search_width - s(74),
+                s(24),
+            );
             place(
                 self.buttons[GO - 1],
-                left + width - s(43),
-                y + s(114),
+                left + search_width - s(43),
+                label_y + s(33),
                 s(33),
                 s(32),
             );
-            place(self.more_tiles, left, y + s(213), width, s(28));
-            let count = self
-                .tiles()
-                .iter()
-                .filter(|s| !s.url.is_empty())
-                .count()
-                .max(1) as i32;
-            let tile = (width - s(8) * (count - 1)) / count;
-            let mut x = left;
-            for (i, h) in self.dial.iter().enumerate() {
-                if self.tiles().get(i).is_some_and(|t| !t.url.is_empty()) {
-                    place(*h, x, y + s(169), tile, s(39));
-                    x += tile + s(8);
-                }
+            let grid_y = label_y + s(93);
+            if dial {
+                self.layout_grid(left, grid_y, width, (h - grid_y - s(32)).max(1));
             }
             44
         } else {
@@ -957,6 +897,8 @@ impl Controls {
                     &[
                         (SAVE_TILE, "Добавить текущий сайт"),
                         (REMOVE_TILE, "Удалить дополнительный ярлык…"),
+                        (WALLPAPER, "Выбрать фоновое изображение…"),
+                        (CLEAR_WALLPAPER, "Вернуть фон темы"),
                     ][..],
                 ),
             ] {

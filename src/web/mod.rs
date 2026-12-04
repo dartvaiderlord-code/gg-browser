@@ -211,7 +211,6 @@ impl Browser {
     }
     fn refresh_tiles(&mut self) -> std::io::Result<()> {
         self.ui.extra_tiles = library::read("Dial")?;
-        self.ui.dial_page = self.ui.dial_page.min(self.ui.extra_tiles.len().div_ceil(4));
         Ok(())
     }
     unsafe fn display(&self) {
@@ -573,9 +572,10 @@ impl Browser {
                     self.feedback(&e.to_string());
                 }
             }
-            MORE_TILES => {
-                self.ui.dial_page =
-                    (self.ui.dial_page + 1) % (self.ui.extra_tiles.len().div_ceil(4) + 1);
+            WALLPAPER | CLEAR_WALLPAPER => {
+                if let Err(e) = wallpaper::change(self.ui.frame, action == CLEAR_WALLPAPER) {
+                    message(&e);
+                }
                 self.display();
             }
             REOPEN => {
@@ -594,8 +594,8 @@ impl Browser {
                     message(&e);
                 }
             }
-            id if (options::DIAL_BASE..options::DIAL_BASE + 4).contains(&id) => {
-                if let Some(tile) = self.ui.tiles().get(id - options::DIAL_BASE) {
+            id if id >= options::DIAL_BASE => {
+                if let Some(tile) = self.ui.tile(id - options::DIAL_BASE) {
                     self.navigate(i, tile.url.clone());
                 }
             }

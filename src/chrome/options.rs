@@ -3,7 +3,7 @@ use super::*;
 use crate::settings::{Home, Search, Settings, Shortcut};
 pub const OPTIONS: usize = 60;
 pub const OPTIONS_CHANGED: u32 = WM_APP + 40;
-pub const DIAL_BASE: usize = 80;
+pub const DIAL_BASE: usize = 1024;
 const HOME_CHOICE: i32 = 101;
 const SITE: i32 = 102;
 const ENGINE: i32 = 103;

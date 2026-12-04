@@ -380,12 +380,11 @@ impl Browser {
                     message(&e);
                 }
             }
-            id if (options::DIAL_BASE..options::DIAL_BASE + 4).contains(&id) => self.navigate(
-                Navigation::Visit,
-                self.ui.settings.shortcuts[id - options::DIAL_BASE]
-                    .url
-                    .clone(),
-            ),
+            id if id >= options::DIAL_BASE => {
+                if let Some(tile) = self.ui.tile(id - options::DIAL_BASE) {
+                    self.navigate(Navigation::Visit, tile.url.clone());
+                }
+            }
             BACK | FORWARD | RELOAD => {
                 let action = match id {
                     BACK => Navigation::Back,

@@ -38,7 +38,7 @@ fn searches_encode_words_and_preserve_explicit_addresses() {
 }
 
 #[test]
-fn filters_only_ads_at_dns_boundaries_and_before_network() {
+fn filters_only_ads_at_dns_boundaries() {
     assert!(adblock::HOSTS.windows(2).all(|p| p[0] < p[1]));
     for url in [
         "https://DOUBLECLICK.net/x",
@@ -53,12 +53,6 @@ fn filters_only_ads_at_dns_boundaries_and_before_network() {
     ] {
         assert!(!adblock::blocked(&Url::parse(url).unwrap()));
     }
-    let err = gg_browser::network::fetch_source(
-        &gg_browser::network::agent(),
-        Url::parse("http://x.doubleclick.net:9/test").unwrap(),
-        |_, _| panic!("request should be blocked before dispatch"),
-    );
-    assert!(err.err().unwrap().contains("рекламы"));
 }
 
 #[test]
@@ -71,7 +65,6 @@ fn home_and_shortcuts_survive_save_restart_and_invalid_input() {
         site: "example.org".into(),
         search: Search::Yandex,
         block_ads: false,
-        animations: false,
         ..Default::default()
     };
     cfg.shortcuts[0] = Shortcut {

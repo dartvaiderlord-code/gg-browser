@@ -21,13 +21,62 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const UPDATE: u32 = WM_APP + 30;
 const FOCUS_ADDRESS: usize = 50;
 const NEXT_TAB: usize = 51;
 const PREV_TAB: usize = 52;
+
+/// Decode displayable UTF-8 escapes while keeping encoded delimiters and controls intact.
+fn display_url(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('%') {
+        return raw.into();
+    }
+    fn escape(text: &str) -> Option<u8> {
+        let hex = text.strip_prefix('%')?.get(..2)?;
+        u8::from_str_radix(hex, 16).ok()
+    }
+    let mut text = raw;
+    let mut display = String::with_capacity(raw.len());
+    while let Some(i) = text.find('%') {
+        display.push_str(&text[..i]);
+        text = &text[i..];
+        let size = match escape(text) {
+            Some(0xc2..=0xdf) => 2,
+            Some(0xe0..=0xef) => 3,
+            Some(0xf0..=0xf4) => 4,
+            _ => 0,
+        };
+        let mut utf8 = [0; 4];
+        let valid = size != 0
+            && utf8[..size].iter_mut().enumerate().all(|(i, out)| {
+                if let Some(byte) = text.get(i * 3..).and_then(escape) {
+                    *out = byte;
+                    true
+                } else {
+                    false
+                }
+            });
+        if valid
+            && let Ok(decoded) = std::str::from_utf8(&utf8[..size])
+            && decoded.chars().all(|c| c.is_alphanumeric())
+        {
+            display.push_str(decoded);
+            text = &text[size * 3..];
+        } else {
+            display.push('%');
+            text = &text[1..];
+        }
+    }
+    display.push_str(text);
+    if url::Url::parse(&display).is_ok_and(|parsed| parsed.as_str() == raw) {
+        display.into()
+    } else {
+        raw.into()
+    }
+}
 
 #[derive(Clone)]
 struct Queue {
@@ -177,7 +226,7 @@ impl Browser {
         }
         index
     }
-    unsafe fn label(&self, i: usize, insert: bool) {
+    fn label(&self, i: usize, insert: bool) {
         self.ui.tab_label(i, &self.tabs[i].title, insert);
     }
     unsafe fn select(&mut self, i: usize) {
@@ -188,10 +237,13 @@ impl Browser {
             && let Some(old) = self.tabs.get_mut(self.active)
         {
             let draft = value(self.ui.edit);
-            old.draft = (draft != old.url).then_some(draft);
+            old.draft = (draft != display_url(&old.url)).then_some(draft);
             if let Some(v) = &old.view {
                 let _ = v.visible(false);
             }
+        }
+        if self.active != i {
+            title(self.ui.search, "");
         }
         self.active = i;
         self.wake();
@@ -216,8 +268,9 @@ impl Browser {
     unsafe fn display(&self) {
         let t = &self.tabs[self.active];
         let home = t.view.is_none() && t.pending.is_none();
-        SendMessageW(self.ui.tabs, TCM_SETCURSEL, self.active, 0);
-        title(self.ui.edit, t.draft.as_deref().unwrap_or(&t.url));
+        self.ui.tab_selected(self.active);
+        let address = display_url(&t.url);
+        title(self.ui.edit, t.draft.as_deref().unwrap_or(&address));
         title(self.ui.frame, &format!("{} — GG Browser", t.title));
         self.feedback(&t.status);
         self.ui.start_page(home);
@@ -265,6 +318,10 @@ impl Browser {
         EnableWindow(self.ui.buttons[FORWARD - 1], forward.0);
     }
     unsafe fn close(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let was_active = self.active == i;
         let active_id = self.tabs[self.active].id;
         let closed = self.tabs.remove(i);
         if !closed.url.is_empty() {
@@ -280,7 +337,7 @@ impl Browser {
         {
             self.env = None;
         }
-        SendMessageW(self.ui.tabs, TCM_DELETEITEM, i, 0);
+        self.ui.tab_removed(i);
         if self.tabs.is_empty() {
             self.active = 0;
             let i = self.tab(false);
@@ -294,8 +351,29 @@ impl Browser {
             .iter()
             .position(|t| t.id == active_id)
             .unwrap_or(i.min(self.tabs.len() - 1));
-        self.wake();
-        self.display();
+        if was_active {
+            title(self.ui.search, "");
+            self.wake();
+            self.display();
+            if self.tabs[self.active].view.is_none() {
+                self.ui.address_focus();
+            }
+        } else {
+            self.ui.tab_selected(self.active);
+            self.layout();
+        }
+    }
+    unsafe fn reorder(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.tabs.iter().position(|tab| tab.id == active).unwrap();
+        self.ui.tab_moved(from, to);
+        self.ui.tab_selected(self.active);
+        self.layout();
     }
     unsafe fn navigate(&mut self, i: usize, input: String) {
         let url = match address(&input) {
@@ -387,7 +465,10 @@ impl Browser {
         self.starting = false;
         for i in 0..self.tabs.len() {
             if self.tabs[i].pending.is_some() {
-                self.fail(i,format!("WebView2 недоступен. Установите Microsoft Edge WebView2 Runtime или выберите «Чтение». {e}"));
+                self.fail(
+                    i,
+                    format!("WebView2 недоступен. Установите Microsoft Edge WebView2 Runtime. {e}"),
+                );
             }
         }
     }
@@ -466,16 +547,17 @@ impl Browser {
                 };
                 let changed = t.url != url;
                 let show_source = i == self.active
-                    && (GetFocus() != self.ui.edit || value(self.ui.edit) == t.url);
+                    && (GetFocus() != self.ui.edit || value(self.ui.edit) == display_url(&t.url));
                 t.url = url;
                 self.label(i, false);
+                self.ui.layout_tabs();
                 if i == self.active {
                     title(
                         self.ui.frame,
                         &format!("{} — GG Browser", self.tabs[i].title),
                     );
                     if changed && show_source {
-                        title(self.ui.edit, &self.tabs[i].url);
+                        title(self.ui.edit, &display_url(&self.tabs[i].url));
                         self.tabs[i].draft = None;
                     }
                     self.navigation();
@@ -563,7 +645,11 @@ impl Browser {
     unsafe fn action(&mut self, action: usize) -> WinResult<()> {
         let i = self.active;
         match action {
-            GO => match self.ui.settings.search.resolve(&value(self.ui.edit)) {
+            GO | HOME_SEARCH => match self.ui.settings.search.resolve(&value(if action == GO {
+                self.ui.edit
+            } else {
+                self.ui.search
+            })) {
                 Ok(url) => self.navigate(i, url.into()),
                 Err(e) => self.feedback(&e),
             },
@@ -597,6 +683,8 @@ impl Browser {
             id if id >= options::DIAL_BASE => {
                 if let Some(tile) = self.ui.tile(id - options::DIAL_BASE) {
                     self.navigate(i, tile.url.clone());
+                } else if let Err(error) = options::add_site(&self.ui) {
+                    message(&error);
                 }
             }
             RELOAD if self.tabs[i].view.is_none() && !self.tabs[i].url.is_empty() => {
@@ -623,15 +711,12 @@ impl Browser {
                 self.select((i + if action == NEXT_TAB { 1 } else { n - 1 }) % n);
             }
             FOCUS_ADDRESS => self.ui.address_focus(),
-            MODE_MENU => self.ui.mode_menu(),
-            WEB_MODE | READER_MODE => {
-                let url = &self.tabs[i].url;
-                if let Err(e) = choose_mode(
-                    Mode::Web,
-                    action,
-                    Some(url.as_str()).filter(|s| address(s).is_ok()),
-                ) {
+            OVERFLOW => self.ui.tab_menu(),
+            CUSTOMIZE => self.ui.customize(),
+            STAR => {
+                if let Err(e) = self.saved_links(SAVE_BOOKMARK) {
                     self.feedback(&e.to_string());
+                    self.layout();
                 }
             }
             MENU => self.ui.menu(self.points),
@@ -650,7 +735,7 @@ impl Browser {
                 for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                     v.controller.SetZoomFactor(self.points as f64 / 13.)?;
                 }
-                InvalidateRect(self.ui.frame, null(), 1);
+                self.ui.apply_theme();
                 self.display();
             }
             _ => {
@@ -671,7 +756,7 @@ impl Browser {
 pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
     let (theme, points) = preferences();
     THEME.set(theme);
-    let ui = Controls::new(Mode::Web)?;
+    let ui = Controls::new()?;
     ShowWindow(ui.page, SW_HIDE);
     let queue = Queue {
         frame: ui.frame,
@@ -726,12 +811,30 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
                 }
             }
             SWITCH => b.select(msg.wParam),
+            CLOSE_INDEX => b.close(msg.wParam),
+            MOVE_TAB => b.reorder(msg.wParam, msg.lParam as usize),
+            options::ADD_SITE => {
+                if let Some(site) = options::take_site() {
+                    match library::save("Dial", &site).and_then(|_| b.refresh_tiles()) {
+                        Ok(()) => b.layout(),
+                        Err(error) => message(&error.to_string()),
+                    }
+                }
+            }
             LAYOUT => b.layout(),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let action = shortcut(msg.wParam as u16).or_else(|| {
                     (msg.wParam == VK_RETURN as usize)
                         .then(|| GetFocus())
-                        .and_then(|h| if h == b.ui.edit { Some(GO) } else { None })
+                        .and_then(|h| {
+                            if h == b.ui.edit {
+                                Some(GO)
+                            } else if h == b.ui.search {
+                                Some(HOME_SEARCH)
+                            } else {
+                                None
+                            }
+                        })
                 });
                 if let Some(action) = action {
                     if let Err(e) = b.action(action) {
@@ -758,7 +861,6 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
     b.tabs.clear();
     b.env = None;
     b.queue.events.borrow_mut().clear();
-    DeleteObject(b.ui.font);
     let com = b.com;
     drop(b);
     if com {

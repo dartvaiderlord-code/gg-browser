@@ -225,7 +225,9 @@ unsafe fn context_menu(
                 &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
                     if index == 1 {
                         q.send(Event::NewTab(url.clone()));
-                    } else if let Err(e) = Mode::Web.launch(Some(&url)) {
+                    } else if let Err(e) = std::env::current_exe()
+                        .and_then(|exe| std::process::Command::new(exe).arg(&url).spawn())
+                    {
                         message(&e.to_string());
                     }
                     Ok(())

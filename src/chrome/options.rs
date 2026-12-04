@@ -8,7 +8,6 @@ const HOME_CHOICE: i32 = 101;
 const SITE: i32 = 102;
 const ENGINE: i32 = 103;
 const ADS: i32 = 104;
-const MOTION: i32 = 105;
 const FIELDS: i32 = 110;
 const HINT: i32 = 122;
 thread_local! {static WINDOW:Cell<HWND>=const{Cell::new(null_mut())};}
@@ -20,16 +19,8 @@ fn file() -> std::io::Result<PathBuf> {
 pub(super) fn load() -> Settings {
     file().map(|p| Settings::read(&p)).unwrap_or_default()
 }
-pub(super) unsafe fn apply(settings: &Settings) {
+pub(super) fn apply(settings: &Settings) {
     crate::adblock::ENABLED.store(settings.block_ads, std::sync::atomic::Ordering::Relaxed);
-    let mut system = 1i32;
-    SystemParametersInfoW(
-        SPI_GETCLIENTAREAANIMATION,
-        0,
-        (&mut system as *mut i32).cast(),
-        0,
-    );
-    tabs::motion(settings.animations && system != 0);
 }
 pub unsafe fn dialog_message(msg: &MSG) -> bool {
     let hwnd = WINDOW.get();
@@ -59,7 +50,6 @@ unsafe fn save(hwnd: HWND) -> Result<(), String> {
         site: value(get(SITE)),
         search: Search::ALL[selection(ENGINE).clamp(0, 3) as usize],
         block_ads: checked(ADS),
-        animations: checked(MOTION),
         shortcuts: std::array::from_fn(|i| Shortcut {
             name: value(get(FIELDS + i as i32 * 2)),
             url: value(get(FIELDS + i as i32 * 2 + 1)),
@@ -68,15 +58,13 @@ unsafe fn save(hwnd: HWND) -> Result<(), String> {
     cfg.validate()?;
     cfg.save(&file().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    for class in [w!("GGReaderWindow"), w!("GGWebWindow")] {
-        let mut next = null_mut();
-        loop {
-            next = FindWindowExW(null_mut(), next, class, null());
-            if next.is_null() {
-                break;
-            }
-            PostMessageW(next, OPTIONS_CHANGED, 0, 0);
+    let mut next = null_mut();
+    loop {
+        next = FindWindowExW(null_mut(), next, w!("GGWebWindow"), null());
+        if next.is_null() {
+            break;
         }
+        PostMessageW(next, OPTIONS_CHANGED, 0, 0);
     }
     Ok(())
 }
@@ -84,7 +72,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
     match msg {
         WM_COMMAND => match (wp & 0xffff) as i32 {
             IDOK => {
-                match save(hwnd) {
+                let result = if GetDlgItem(hwnd, NEW_URL).is_null() {
+                    save(hwnd)
+                } else {
+                    submit_site(hwnd)
+                };
+                match result {
                     Ok(()) => {
                         DestroyWindow(hwnd);
                     }
@@ -135,7 +128,7 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         left: 0,
         top: 0,
         right: scale(576),
-        bottom: scale(512),
+        bottom: scale(470),
     };
     let style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
     AdjustWindowRectEx(&mut rect, style, 0, WS_EX_CONTROLPARENT);
@@ -252,35 +245,25 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
             crate::MAX_URL,
         );
     }
-    for (id, text, y, enabled) in [
-        (
-            ADS,
-            "Блокировать запросы к рекламным сетям",
-            347,
-            cfg.block_ads,
-        ),
-        (MOTION, "Плавное переключение вкладок", 380, cfg.animations),
-    ] {
-        let c = child(
-            w!("BUTTON"),
-            text,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            id,
-            22,
-            y,
-            530,
-            27,
-        );
-        SendMessageW(c, BM_SETCHECK, enabled as usize, 0);
-    }
-    child(w!("STATIC"), "", 0, HINT, 22, 415, 532, 36);
+    let adblock = child(
+        w!("BUTTON"),
+        "Блокировать запросы к рекламным сетям",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        ADS,
+        22,
+        344,
+        530,
+        29,
+    );
+    SendMessageW(adblock, BM_SETCHECK, cfg.block_ads as usize, 0);
+    child(w!("STATIC"), "", 0, HINT, 22, 378, 532, 26);
     child(
         w!("BUTTON"),
         "Отмена",
         WS_TABSTOP,
         IDCANCEL,
         319,
-        458,
+        418,
         107,
         33,
     );
@@ -290,11 +273,139 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         IDOK,
         437,
-        458,
+        418,
         117,
         33,
     );
     ShowWindow(hwnd, SW_SHOW);
     SetFocus(home);
+    Ok(())
+}
+
+pub const ADD_SITE: u32 = WM_APP + 41;
+const NEW_URL: i32 = 130;
+const NEW_NAME: i32 = 131;
+thread_local! {static SAVED_SITE: std::cell::RefCell<Option<Shortcut>> = const { std::cell::RefCell::new(None) };}
+
+pub fn take_site() -> Option<Shortcut> {
+    SAVED_SITE.take()
+}
+
+unsafe fn submit_site(hwnd: HWND) -> Result<(), String> {
+    let url = crate::address(&value(GetDlgItem(hwnd, NEW_URL)))?;
+    let name = value(GetDlgItem(hwnd, NEW_NAME));
+    let name = name.trim();
+    let name = if name.is_empty() {
+        url.host_str().unwrap_or_default()
+    } else {
+        name
+    };
+    SAVED_SITE.replace(Some(Shortcut {
+        name: name.into(),
+        url: url.into(),
+    }));
+    PostMessageW(GetWindow(hwnd, GW_OWNER), ADD_SITE, 0, 0);
+    Ok(())
+}
+
+pub unsafe fn add_site(ui: &Controls) -> Result<(), String> {
+    if !WINDOW.get().is_null() {
+        SetForegroundWindow(WINDOW.get());
+        return Ok(());
+    }
+    let class = w!("GGAddSite");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(procedure),
+        hInstance: GetModuleHandleW(null()),
+        lpszClassName: class,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let s = |n| ui.scale(n);
+    let mut parent = RECT::default();
+    GetWindowRect(ui.frame, &mut parent);
+    let popup = CreateWindowExW(
+        WS_EX_CONTROLPARENT,
+        class,
+        w!("Добавить сайт"),
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        (parent.left + parent.right - s(432)) / 2,
+        (parent.top + parent.bottom - s(250)) / 2,
+        s(432),
+        s(250),
+        ui.frame,
+        null_mut(),
+        wc.hInstance,
+        null(),
+    );
+    if popup.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    WINDOW.set(popup);
+    let control = |class, label: &str, style, id, left, top, width, height| {
+        let hwnd = child(popup, class, label, style | WS_VISIBLE, id);
+        MoveWindow(hwnd, s(left), s(top), s(width), s(height), 0);
+        SendMessageW(hwnd, WM_SETFONT, ui.font as usize, 0);
+        hwnd
+    };
+    control(w!("STATIC"), "Адрес сайта", 0, 0, 20, 17, 376, 21);
+    let url = control(
+        w!("EDIT"),
+        "",
+        WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        NEW_URL as usize,
+        20,
+        41,
+        376,
+        28,
+    );
+    SendMessageW(url, EM_SETLIMITTEXT, crate::MAX_URL, 0);
+    SendMessageW(url, EM_SETCUEBANNER, 1, w!("https://example.org") as isize);
+    control(
+        w!("STATIC"),
+        "Название (необязательно)",
+        0,
+        0,
+        20,
+        82,
+        376,
+        21,
+    );
+    let name = control(
+        w!("EDIT"),
+        "",
+        WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        NEW_NAME as usize,
+        20,
+        106,
+        376,
+        28,
+    );
+    SendMessageW(name, EM_SETLIMITTEXT, 64, 0);
+    control(w!("STATIC"), "", 0, HINT as usize, 20, 139, 376, 23);
+    control(
+        w!("BUTTON"),
+        "Отмена",
+        WS_TABSTOP,
+        IDCANCEL as usize,
+        186,
+        172,
+        98,
+        30,
+    );
+    control(
+        w!("BUTTON"),
+        "Добавить",
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        IDOK as usize,
+        296,
+        172,
+        100,
+        30,
+    );
+    ShowWindow(popup, SW_SHOW);
+    SetFocus(url);
     Ok(())
 }

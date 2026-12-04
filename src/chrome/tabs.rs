@@ -1,198 +1,320 @@
-//! Keep the native tab control's selection, keyboard handling, scrolling and accessibility.
+//! The visible tabs are real Windows buttons, including each close target.
 use super::*;
-use std::time::{Duration, Instant};
-const TRANSITION: Duration = Duration::from_millis(150);
-const TIMER: usize = 1;
-#[derive(Clone, Copy)]
-struct Slide {
-    target: isize,
-    offset: i32,
-    since: Instant,
-}
-thread_local! {
-    static ENABLED:Cell<bool>=const{Cell::new(true)};
-    static SELECTED:Cell<isize>=const{Cell::new(-1)};
-    static SLIDE:Cell<Option<Slide>>=const{Cell::new(None)};
-}
-pub(super) fn motion(enabled: bool) {
-    ENABLED.set(enabled);
-    if !enabled {
-        SLIDE.set(None);
-    }
-}
-fn offset() -> i32 {
-    SLIDE.get().map_or(0, |s| {
-        let remaining =
-            (1.0 - s.since.elapsed().as_secs_f32() / TRANSITION.as_secs_f32()).clamp(0.0, 1.0);
-        (s.offset as f32 * remaining.powi(3)).round() as i32
-    })
-}
-unsafe fn bounds(hwnd: HWND, index: isize) -> Option<RECT> {
-    let mut r = RECT::default();
-    (index >= 0
-        && SendMessageW(
-            hwnd,
-            TCM_GETITEMRECT,
-            index as usize,
-            &mut r as *mut _ as isize,
-        ) != 0)
-        .then_some(r)
-}
+use std::cell::RefCell;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
-pub(super) unsafe fn install(hwnd: HWND) -> Result<(), String> {
-    if SetWindowSubclass(hwnd, Some(procedure), 1, 0) == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    Ok(())
+pub(super) const FIRST: usize = 256;
+const INDEX: windows_sys::core::PCWSTR = w!("GG.TabIndex");
+const SELECTED: windows_sys::core::PCWSTR = w!("GG.TabSelected");
+
+#[derive(Default)]
+pub(super) struct Strip {
+    names: RefCell<Vec<String>>,
+    buttons: RefCell<Vec<(HWND, HWND)>>,
+    active: Cell<usize>,
+    first: Cell<usize>,
 }
 
-unsafe extern "system" fn procedure(
+impl Strip {
+    pub(super) fn label(&self, i: usize, name: &str, insert: bool) {
+        let mut names = self.names.borrow_mut();
+        if insert {
+            names.insert(i, name.to_owned());
+        } else {
+            names[i] = name.to_owned();
+        }
+    }
+
+    pub(super) fn remove(&self, index: usize) {
+        self.names.borrow_mut().remove(index);
+    }
+
+    pub(super) fn select(&self, index: usize) {
+        self.active.set(index);
+    }
+
+    pub(super) fn move_tab(&self, from: usize, to: usize) {
+        let mut names = self.names.borrow_mut();
+        let name = names.remove(from);
+        names.insert(to, name);
+    }
+
+    pub(super) unsafe fn layout(&self, ui: &Controls, width: i32) {
+        let s = |v: i32| ui.scale(v);
+        let names = self.names.borrow();
+        let capacity = ((width - s(96)) / s(96)).max(1) as usize;
+        let visible = names.len().min(capacity).min((DIAL_BASE - FIRST) / 2);
+        let first = self
+            .first
+            .get()
+            .min(names.len().saturating_sub(visible))
+            .clamp(
+                (self.active.get() + 1).saturating_sub(visible),
+                self.active.get(),
+            );
+        self.first.set(first);
+        let pitch = ((width - s(96)) / visible.max(1) as i32).clamp(s(96), s(218));
+        let mut buttons = self.buttons.borrow_mut();
+        for (slot, (i, name)) in names
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(visible)
+            .enumerate()
+        {
+            if buttons.len() == slot {
+                // Create × first so it remains above the full-width tab in sibling z-order.
+                let id = FIRST + slot * 2;
+                let close = button(ui.frame, "Закрыть вкладку", id + 1);
+                let tab = button(ui.frame, "", id);
+                if tab.is_null() || close.is_null() {
+                    DestroyWindow(tab);
+                    DestroyWindow(close);
+                    break;
+                }
+                SetWindowPos(close, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                SendMessageW(tab, WM_SETFONT, ui.font as usize, 0);
+                buttons.push((tab, close));
+            }
+            let (tab, close) = buttons[slot];
+            let selected = i == self.active.get();
+            for hwnd in [tab, close] {
+                SetPropW(hwnd, INDEX, (i + 1) as _);
+                if selected {
+                    SetPropW(hwnd, SELECTED, 1usize as _);
+                } else {
+                    RemovePropW(hwnd, SELECTED);
+                }
+            }
+            let text = if name.is_empty() {
+                "Новая вкладка"
+            } else {
+                name
+            };
+            if value(tab) != text {
+                title(tab, text);
+                title(close, &format!("Закрыть вкладку «{text}»"));
+            }
+            let x = s(8) + slot as i32 * pitch;
+            MoveWindow(tab, x, s(6), pitch - s(4), s(34), 1);
+            MoveWindow(close, x + pitch - s(31), s(11), s(23), s(24), 1);
+            ShowWindow(tab, SW_SHOW);
+            ShowWindow(close, SW_SHOW);
+        }
+        for &(tab, close) in buttons.iter().skip(visible) {
+            ShowWindow(tab, SW_HIDE);
+            ShowWindow(close, SW_HIDE);
+        }
+        let x = s(8) + visible as i32 * pitch;
+        MoveWindow(ui.plus, x, s(7), s(32), s(32), 1);
+        MoveWindow(ui.overflow, width - s(39), s(7), s(32), s(32), 1);
+        ShowWindow(
+            ui.overflow,
+            if names.len() > visible {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+
+    pub(super) unsafe fn menu(&self, ui: &Controls) {
+        let menu = CreatePopupMenu();
+        for (i, label) in self.names.borrow().iter().enumerate() {
+            let flags = if i == self.active.get() {
+                MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let text = wide(
+                &label
+                    .chars()
+                    .take(72)
+                    .collect::<String>()
+                    .replace('&', "&&"),
+            );
+            AppendMenuW(menu, flags, i + 1, text.as_ptr());
+        }
+        if let Some(index) = popup(ui.frame, ui.overflow, menu).checked_sub(1) {
+            PostMessageW(ui.frame, SWITCH, index, 0);
+        }
+    }
+}
+
+unsafe fn index(hwnd: HWND) -> Option<usize> {
+    (GetPropW(hwnd, INDEX) as usize).checked_sub(1)
+}
+
+pub(super) unsafe fn command(frame: HWND, control: HWND, id: usize) {
+    if let Some(i) = index(control) {
+        PostMessageW(frame, if id & 1 == 0 { SWITCH } else { CLOSE_INDEX }, i, 0);
+    }
+}
+
+pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    let p = Palette::current();
+    let close = item.CtlID & 1 != 0;
+    let selected = !GetPropW(item.hwndItem, SELECTED).is_null();
+    let hot = hovered(item.hwndItem) || item.itemState & ODS_SELECTED != 0;
+    let body = GetDlgItem(GetParent(item.hwndItem), item.CtlID as i32 - 1);
+    let base = if selected {
+        p.paper
+    } else if close && hovered(body) {
+        p.hover
+    } else {
+        p.rail
+    };
+    let mut r = item.rcItem;
+    FillRect(dc, &r, brush(dc, if close { base } else { p.rail }));
+    if close {
+        if hot {
+            rounded(dc, r, 7, p.hover, None);
+        }
+        cross(dc, r, p.muted);
+    } else {
+        let s = |n| n * GetDpiForWindow(item.hwndItem).max(96) as i32 / 96;
+        // Draw the whole background under the sibling close button.
+        if selected || hot {
+            rounded(dc, r, s(11), if selected { p.paper } else { p.hover }, None);
+        }
+        let state = RECT {
+            left: s(10),
+            right: s(14),
+            top: r.bottom / 2 - s(2),
+            bottom: r.bottom / 2 + s(2),
+        };
+        rounded(
+            dc,
+            state,
+            s(4),
+            if selected { p.accent } else { p.muted },
+            None,
+        );
+        SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, if selected { p.ink } else { p.muted });
+        r.left += s(22);
+        r.right -= s(29);
+        DrawTextW(
+            dc,
+            wide(&value(item.hwndItem)).as_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+    if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+        InflateRect(&mut r, -3, -3);
+        DrawFocusRect(dc, &r);
+    }
+}
+
+pub(super) unsafe fn pointer(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
+    let i = index(hwnd)?;
+    let frame = GetParent(hwnd);
+    match msg {
+        WM_MBUTTONUP => {
+            PostMessageW(frame, CLOSE_INDEX, i, 0);
+            Some(0)
+        }
+        WM_CONTEXTMENU => {
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, 1, w!("Закрыть вкладку"));
+            AppendMenuW(menu, MF_STRING, 2, w!("Переместить влево"));
+            AppendMenuW(menu, MF_STRING, 3, w!("Переместить вправо"));
+            match popup(frame, hwnd, menu) {
+                1 => {
+                    PostMessageW(frame, CLOSE_INDEX, i, 0);
+                }
+                2 if i > 0 => {
+                    PostMessageW(frame, MOVE_TAB, i, i as isize - 1);
+                }
+                3 => {
+                    PostMessageW(frame, MOVE_TAB, i, i as isize + 1);
+                }
+                _ => {}
+            }
+            Some(0)
+        }
+        WM_LBUTTONUP if GetDlgCtrlID(hwnd) & 1 == 0 => {
+            let mut point = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            ClientToScreen(hwnd, &mut point);
+            let target = WindowFromPoint(point);
+            if GetParent(target) == frame
+                && let Some(other) = index(target)
+                && i != other
+            {
+                // Release the native button's mouse capture without emitting BN_CLICKED.
+                DefSubclassProc(hwnd, WM_CANCELMODE, 0, 0);
+                PostMessageW(frame, MOVE_TAB, i, other as isize);
+                Some(0)
+            } else {
+                Some(DefSubclassProc(hwnd, msg, wp, lp))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) unsafe fn button(frame: HWND, label: &str, id: usize) -> HWND {
+    let hwnd = child(
+        frame,
+        w!("BUTTON"),
+        label,
+        WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW as u32,
+        id,
+    );
+    SetWindowSubclass(hwnd, Some(button_proc), 1, 0);
+    hwnd
+}
+
+const HOT: windows_sys::core::PCWSTR = w!("GG.Hover");
+pub(super) unsafe fn hovered(hwnd: HWND) -> bool {
+    !GetPropW(hwnd, HOT).is_null()
+}
+unsafe extern "system" fn button_proc(
     hwnd: HWND,
     msg: u32,
     wp: usize,
     lp: isize,
-    _id: usize,
-    _data: usize,
+    _: usize,
+    _: usize,
 ) -> isize {
-    match msg {
-        TCM_SETCURSEL => {
-            let res = DefSubclassProc(hwnd, msg, wp, lp);
-            let target = SendMessageW(hwnd, TCM_GETCURSEL, 0, 0);
-            let previous = SELECTED.replace(target);
-            if previous != target {
-                let old_offset = offset();
-                SLIDE.set(None);
-                KillTimer(hwnd, TIMER);
-                if ENABLED.get()
-                    && let (Some(a), Some(b)) = (bounds(hwnd, previous), bounds(hwnd, target))
-                {
-                    SLIDE.set(Some(Slide {
-                        target,
-                        offset: a.left + old_offset - b.left,
-                        since: Instant::now(),
-                    }));
-                    SetTimer(hwnd, TIMER, 16, None);
-                }
-                InvalidateRect(hwnd, null(), 0);
-            }
-            res
+    let hover_changed = match msg {
+        WM_MOUSEMOVE if !hovered(hwnd) => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                ..Default::default()
+            };
+            TrackMouseEvent(&mut track);
+            SetPropW(hwnd, HOT, 1usize as _);
+            true
         }
-        WM_TIMER if wp == TIMER => {
-            if SLIDE.get().is_none_or(|s| s.since.elapsed() >= TRANSITION) {
-                KillTimer(hwnd, TIMER);
-                SLIDE.set(None);
-            }
-            InvalidateRect(hwnd, null(), 0);
-            0
+        WM_MOUSELEAVE => {
+            RemovePropW(hwnd, HOT);
+            true
         }
         WM_NCDESTROY => {
-            KillTimer(hwnd, TIMER);
-            SELECTED.set(-1);
-            SLIDE.set(None);
-            DefSubclassProc(hwnd, msg, wp, lp)
+            RemovePropW(hwnd, HOT);
+            RemovePropW(hwnd, INDEX);
+            RemovePropW(hwnd, SELECTED);
+            RemovePropW(hwnd, w!("GG.DialAdd"));
+            false
         }
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            paint(hwnd, dc);
-            EndPaint(hwnd, &ps);
-            0
-        }
-        WM_PRINTCLIENT => {
-            paint(hwnd, wp as HDC);
-            0
-        }
-        _ => DefSubclassProc(hwnd, msg, wp, lp),
-    }
-}
-
-unsafe fn paint(hwnd: HWND, dc: HDC) {
-    let saved = SaveDC(dc);
-    let colors = Palette::current();
-    let mut bounds = RECT::default();
-    GetClientRect(hwnd, &mut bounds);
-    FillRect(dc, &bounds, brush(dc, colors.rail));
-    let scale = GetDpiForWindow(hwnd).max(96) as i32;
-    let s = |n: i32| n * scale / 96;
-    SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as _);
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SetBkMode(dc, TRANSPARENT as i32);
-    let active = SendMessageW(hwnd, TCM_GETCURSEL, 0, 0);
-    if let Some(mut r) = self::bounds(hwnd, active) {
-        let dx = if SLIDE.get().is_some_and(|s| s.target == active) {
-            offset()
-        } else {
-            0
-        };
-        r.left += dx + s(2);
-        r.right += dx - s(2);
-        r.top = s(2);
-        r.bottom = bounds.bottom - s(2);
-        SelectObject(dc, brush(dc, colors.field));
-        RoundRect(dc, r.left, r.top, r.right, r.bottom, s(12), s(12));
-        let marker = RECT {
-            left: r.left + s(10),
-            right: r.left + s(12),
-            top: r.top + s(8),
-            bottom: r.bottom - s(8),
-        };
-        FillRect(dc, &marker, brush(dc, colors.accent));
-    }
-    let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, 0, 0);
-    // Off-screen tab labels need neither a text lookup nor a paint call.
-    let mut first = 0;
-    if self::bounds(hwnd, 0).is_some_and(|r| r.right <= 0) {
-        let mut end = count;
-        while first < end {
-            let mid = first + (end - first) / 2;
-            if self::bounds(hwnd, mid).is_some_and(|r| r.right <= 0) {
-                first = mid + 1;
-            } else {
-                end = mid;
-            }
+        _ => false,
+    };
+    if hover_changed {
+        InvalidateRect(hwnd, null(), 0);
+        if index(hwnd).is_some() && GetDlgCtrlID(hwnd) & 1 == 0 {
+            let close = GetDlgItem(GetParent(hwnd), GetDlgCtrlID(hwnd) + 1);
+            InvalidateRect(close, null(), 0);
         }
     }
-    for i in first..count {
-        let Some(mut rect) = self::bounds(hwnd, i) else {
-            break;
-        };
-        if rect.left >= bounds.right {
-            break;
-        }
-        rect.top = s(2);
-        rect.bottom = bounds.bottom - s(2);
-        InflateRect(&mut rect, -s(2), 0);
-        let mut buf = [0u16; 96];
-        let mut tab = TCITEMW {
-            mask: TCIF_TEXT,
-            pszText: buf.as_mut_ptr(),
-            cchTextMax: buf.len() as i32,
-            ..Default::default()
-        };
-        SendMessageW(hwnd, TCM_GETITEMW, i as usize, &mut tab as *mut _ as isize);
-        SetTextColor(
-            dc,
-            if i == active {
-                colors.ink
-            } else {
-                colors.muted
-            },
-        );
-        rect.left += s(19);
-        rect.right -= s(9);
-        DrawTextW(
-            dc,
-            buf.as_ptr(),
-            -1,
-            &mut rect,
-            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        if i == active && GetFocus() == hwnd {
-            InflateRect(&mut rect, -2, -3);
-            DrawFocusRect(dc, &rect);
-        }
-    }
-    RestoreDC(dc, saved);
+    pointer(hwnd, msg, wp, lp).unwrap_or_else(|| DefSubclassProc(hwnd, msg, wp, lp))
 }

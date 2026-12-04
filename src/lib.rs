@@ -1,10 +1,5 @@
-//! Portable reading engine. Platform adapters present a Document and navigate its links.
+//! GG Browser URL validation, preferences and Windows chrome.
 pub mod adblock;
-pub mod document;
-pub mod form;
-pub mod history;
-pub mod javascript;
-pub mod network;
 pub mod settings;
 
 use url::Url;

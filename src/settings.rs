@@ -1,4 +1,4 @@
-//! Shared preferences and address-bar interpretation for both Windows engines.
+//! Saved preferences and address-bar interpretation.
 use crate::{MAX_URL, address};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -84,7 +84,6 @@ pub struct Settings {
     pub site: String,
     pub search: Search,
     pub block_ads: bool,
-    pub animations: bool,
     pub shortcuts: [Shortcut; 4],
 }
 impl Default for Settings {
@@ -94,7 +93,6 @@ impl Default for Settings {
             site: String::new(),
             search: Search::Google,
             block_ads: true,
-            animations: true,
             shortcuts: [
                 ("Википедия", "https://ru.wikipedia.org/"),
                 ("YouTube", "https://www.youtube.com/"),

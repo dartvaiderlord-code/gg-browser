@@ -35,10 +35,10 @@ impl Controls {
     }
     pub(super) unsafe fn layout_grid(&self, left: i32, top: i32, width: i32, height: i32) {
         let s = |v: i32| v * self.dpi / 96;
-        let gap = s(10);
-        let columns = ((width + gap) / (s(130) + gap)).clamp(2, 7) as usize;
-        let count = self.links().count();
-        let card_height = s(72).min(height.max(s(32)));
+        let gap = s(12);
+        let columns = ((width + gap) / (s(111) + gap)).clamp(2, 7) as usize;
+        let count = self.links().count() + 1;
+        let card_height = s(88).min(height.max(s(32)));
         let pitch = card_height + gap;
         let visible_rows = ((height + gap) / pitch).max(1) as usize;
         let rows = count.div_ceil(columns);
@@ -76,20 +76,7 @@ impl Controls {
         let tile_width = (width - gap * (columns as i32 - 1)) / columns as i32;
         for slot in 0..visible {
             if buttons.len() == slot {
-                let b = CreateWindowExW(
-                    0,
-                    w!("BUTTON"),
-                    null(),
-                    WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                    self.frame,
-                    (DIAL_BASE + slot) as _,
-                    GetModuleHandleW(null()),
-                    null(),
-                );
+                let b = tabs::button(self.frame, "", DIAL_BASE + slot);
                 if b.is_null() {
                     break;
                 }
@@ -97,9 +84,15 @@ impl Controls {
                 buttons.push(b);
             }
             let b = buttons[slot];
-            let name = &self.tile(slot).unwrap().name;
-            if value(b) != *name {
+            let link = self.tile(slot);
+            let name = link.map_or("Добавить сайт", |site| site.name.as_str());
+            if value(b) != name {
                 title(b, name);
+            }
+            if link.is_none() {
+                SetPropW(b, w!("GG.DialAdd"), 1usize as _);
+            } else {
+                RemovePropW(b, w!("GG.DialAdd"));
             }
             let x = left + (slot % columns) as i32 * (tile_width + gap);
             MoveWindow(
@@ -110,7 +103,7 @@ impl Controls {
                 card_height,
                 1,
             );
-            let region = CreateRoundRectRgn(0, 0, tile_width + 1, card_height + 1, s(16), s(16));
+            let region = CreateRoundRectRgn(0, 0, tile_width + 1, card_height + 1, s(22), s(22));
             if SetWindowRgn(b, region, 1) == 0 {
                 DeleteObject(region);
             }
@@ -150,70 +143,78 @@ pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let r = item.rcItem;
     let p = Palette::current();
-    let saved = SaveDC(dc);
-    let s = |v: i32| v * GetDpiForWindow(item.hwndItem) as i32 / 96;
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCPenColor(
+    let s = |v: i32| v * GetDpiForWindow(item.hwndItem).max(96) as i32 / 96;
+    let hot = tabs::hovered(item.hwndItem) || item.itemState & ODS_SELECTED != 0;
+    let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+    let add = !GetPropW(item.hwndItem, w!("GG.DialAdd")).is_null();
+    let fill = if hot { p.hover } else { p.field };
+    FillRect(dc, &r, brush(dc, fill));
+    rounded(
         dc,
-        if item.itemState & (ODS_FOCUS | ODS_SELECTED) != 0 {
-            p.link
-        } else {
-            p.line
-        },
+        r,
+        s(22),
+        fill,
+        Some(if focused { p.accent } else { p.line }),
     );
-    SelectObject(dc, brush(dc, p.field));
-    RoundRect(dc, 0, 0, r.right, r.bottom, s(16), s(16));
+
     let name = value(item.hwndItem);
     let colors = [
-        rgb(56, 94, 130),
-        rgb(95, 75, 126),
-        rgb(50, 101, 83),
-        rgb(137, 82, 61),
-        rgb(69, 89, 145),
-        rgb(126, 65, 92),
+        rgb(65, 86, 185),
+        rgb(87, 62, 151),
+        rgb(29, 113, 102),
+        rgb(161, 59, 77),
+        rgb(43, 95, 158),
+        rgb(142, 79, 47),
     ];
-    let index = name.bytes().fold(0usize, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(b as usize)
+    let index = name.bytes().fold(0usize, |hash, b| {
+        hash.wrapping_mul(31).wrapping_add(b as usize)
     });
-    let badge = colors[index % colors.len()];
-    let mut icon = RECT {
-        left: s(12),
-        top: s(9),
-        right: s(40),
-        bottom: s(37),
-    };
-    SelectObject(dc, brush(dc, badge));
-    SetDCPenColor(dc, badge);
-    RoundRect(dc, icon.left, icon.top, icon.right, icon.bottom, s(9), s(9));
-    SetBkMode(dc, TRANSPARENT as i32);
+    let h = r.bottom - r.top;
+    let center = r.right / 2;
+    let size = s(33).min((h - s(28)).max(0));
+    let top = ((h - size - s(26)) / 2).max(0);
     SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
-    SetTextColor(dc, rgb(255, 255, 255));
-    let initial: String = name
-        .trim()
-        .chars()
-        .take(1)
-        .flat_map(char::to_uppercase)
-        .collect();
-    DrawTextW(
-        dc,
-        wide(&initial).as_ptr(),
-        -1,
-        &mut icon,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    SetTextColor(dc, p.ink);
+    SetBkMode(dc, TRANSPARENT as i32);
+    if size >= s(14) {
+        let mut badge = RECT {
+            left: center - size / 2,
+            right: center + size / 2,
+            top,
+            bottom: top + size,
+        };
+        if add {
+            rounded(dc, badge, s(11), p.hover, None);
+            icon(dc, badge, ADD_TILE, p.accent);
+        } else {
+            rounded(dc, badge, s(11), colors[index % colors.len()], None);
+            SetTextColor(dc, rgb(255, 255, 255));
+            let initial: String = name
+                .trim()
+                .chars()
+                .take(1)
+                .flat_map(char::to_uppercase)
+                .collect();
+            DrawTextW(
+                dc,
+                wide(&initial).as_ptr(),
+                -1,
+                &mut badge,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+    SetTextColor(dc, if add { p.muted } else { p.ink });
     let mut label = RECT {
-        left: s(12),
-        right: r.right - s(8),
-        top: icon.bottom,
-        bottom: r.bottom - s(3),
+        left: s(6),
+        right: r.right - s(6),
+        top: if size < s(14) { 0 } else { top + size + s(5) },
+        bottom: h - s(3),
     };
     DrawTextW(
         dc,
         wide(&name).as_ptr(),
         -1,
         &mut label,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    RestoreDC(dc, saved);
 }

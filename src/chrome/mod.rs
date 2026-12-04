@@ -794,7 +794,7 @@ impl Controls {
                 self.home_label,
                 left,
                 label_y,
-                s(118),
+                width,
                 if photo { 0 } else { s(21) },
             );
             let search_width = width.min(s(610));

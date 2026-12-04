@@ -315,8 +315,7 @@ fn webview2_navigation() {
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = listener.local_addr().unwrap();
-    let url = format!("http://gg-browser.test:{}/", proxy.port());
+    let url = format!("http://{}/", listener.local_addr().unwrap());
     let pages = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
     let received_pages = pages.clone();
@@ -336,23 +335,10 @@ fn webview2_navigation() {
                         break;
                     }
                 }
-                // An explicit loopback proxy serves both HTTP origins without DNS.
-                let Some(url) = request
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|u| url::Url::parse(u).ok())
-                else {
-                    return;
-                };
-                let (mime, body) = if url.host_str() == Some("ads.ad-delivery.net")
-                    && url.path() == "/ad.js"
-                {
+                let (mime, body) = if request.starts_with("GET /ad.js ") {
                     observed.fetch_add(1, Ordering::SeqCst);
                     ("text/javascript", "window.adAssetRan=true")
                 } else {
-                    if url.host_str() != Some("gg-browser.test") {
-                        return;
-                    }
                     received_pages.fetch_add(1, Ordering::SeqCst);
                     (
                         "text/html",
@@ -361,7 +347,7 @@ fn webview2_navigation() {
                         const ad = document.createElement('script');
                         ad.onload = () => document.title = window.adAssetRan ? 'Ad allowed' : 'Missing script';
                         ad.onerror = () => document.title = 'Ad blocked';
-                        ad.src = 'http://ads.ad-delivery.net:' + location.port + '/ad.js';
+                        ad.src = 'http://localhost:' + location.port + '/ad.js';
                         document.head.append(ad);
                     }
                     </script>"#,
@@ -377,11 +363,11 @@ fn webview2_navigation() {
     });
     let dir = std::env::temp_dir().join(format!("gg-web-runtime-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let profile = dir.join("GG Browser");
+    std::fs::create_dir_all(&profile).unwrap();
+    // Two real loopback origins exercise matching, the WebView2 callback and live preferences.
+    std::fs::write(profile.join("adblock.txt"), "localhost\n").unwrap();
     let mut app = App(Command::new(browser_exe())
-        .env(
-            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            format!("--proxy-server=http://{proxy}"),
-        )
         .arg("--web")
         .env("LOCALAPPDATA", &dir)
         .spawn()

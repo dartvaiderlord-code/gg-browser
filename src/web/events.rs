@@ -241,7 +241,7 @@ unsafe fn context_menu(
 unsafe fn install_ad_filter(core: &ICoreWebView2, env: &ICoreWebView2Environment) -> WinResult<()> {
     // Let WebView2 discard unrelated URLs before dispatching to the UI thread.
     let all_sources = core.cast::<ICoreWebView2_22>().ok();
-    for host in gg_browser::adblock::HOSTS {
+    for host in gg_browser::adblock::hosts() {
         let pattern = wide(&format!("*://*{host}*"));
         if let Some(view) = &all_sources {
             view.AddWebResourceRequestedFilterWithRequestSourceKinds(

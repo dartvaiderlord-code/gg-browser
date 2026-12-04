@@ -1,6 +1,8 @@
 //! Native controls live on the UI thread. WebView2 is created on the first site navigation.
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 mod grid;
+mod icons;
+use icons::{icon, magnifier};
 pub mod options;
 mod tabs;
 pub mod wallpaper;
@@ -191,88 +193,6 @@ unsafe fn rounded(dc: HDC, r: RECT, radius: i32, fill: u32, stroke: Option<u32>)
     }
     RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
 }
-unsafe fn stroke(dc: HDC, points: &[(i32, i32)]) {
-    let mut coords = [POINT::default(); 12];
-    for (dst, &(x, y)) in coords.iter_mut().zip(points) {
-        *dst = POINT { x, y };
-    }
-    Polyline(dc, coords.as_ptr(), points.len() as i32);
-}
-unsafe fn cross(dc: HDC, r: RECT, color: u32) {
-    let x = (r.left + r.right) / 2;
-    let y = (r.top + r.bottom) / 2;
-    let d = ((r.bottom - r.top) / 6).max(3);
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCPenColor(dc, color);
-    stroke(dc, &[(x - d, y - d), (x + d + 1, y + d + 1)]);
-    stroke(dc, &[(x - d, y + d), (x + d + 1, y - d - 1)]);
-}
-unsafe fn icon(dc: HDC, r: RECT, id: usize, color: u32) {
-    let x = (r.left + r.right) / 2;
-    let y = (r.top + r.bottom) / 2;
-    let d = ((r.bottom - r.top) * 5 / 29).max(4);
-    let points = |p: &[(i32, i32)]| {
-        let mut coords = [POINT::default(); 12];
-        for (dst, &(a, b)) in coords.iter_mut().zip(p) {
-            *dst = POINT {
-                x: x + a * d / 5,
-                y: y + b * d / 5,
-            };
-        }
-        Polyline(dc, coords.as_ptr(), p.len() as i32);
-    };
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCPenColor(dc, color);
-    match id {
-        NEW_TAB | ADD_TILE => {
-            points(&[(-5, 0), (6, 0)]);
-            points(&[(0, -5), (0, 6)]);
-        }
-        MENU => {
-            SelectObject(dc, brush(dc, color));
-            for a in [-d, 0, d] {
-                Ellipse(dc, x + a - 1, y - 1, x + a + 2, y + 2);
-            }
-        }
-        OVERFLOW => points(&[(-5, -2), (0, 3), (5, -2)]),
-        BACK | FORWARD | GO | HOME_SEARCH => {
-            let dir = if id == BACK { -1 } else { 1 };
-            points(&[(-5 * dir, 0), (5 * dir, 0)]);
-            points(&[(0, -5), (5 * dir, 0), (0, 5)]);
-        }
-        RELOAD => {
-            Arc(
-                dc,
-                x - d,
-                y - d,
-                x + d + 1,
-                y + d + 1,
-                x + d,
-                y - d,
-                x + d,
-                y,
-            );
-            points(&[(5, -6), (5, -1), (0, -1)]);
-        }
-        BRAND => points(&[(-6, 0), (0, -6), (6, 0), (4, 0), (4, 6), (-4, 6), (-4, 0)]),
-        STAR => {
-            points(&[
-                (0, -7),
-                (2, -2),
-                (7, -2),
-                (3, 1),
-                (4, 7),
-                (0, 4),
-                (-4, 7),
-                (-3, 1),
-                (-7, -2),
-                (-2, -2),
-                (0, -7),
-            ]);
-        }
-        _ => {}
-    }
-}
 unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let saved = SaveDC(dc);
@@ -340,20 +260,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     }
     RestoreDC(dc, saved);
 }
-unsafe fn magnifier(dc: HDC, x: i32, y: i32, radius: i32, color: u32) {
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SelectObject(dc, GetStockObject(NULL_BRUSH));
-    SetDCPenColor(dc, color);
-    Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
-    stroke(
-        dc,
-        &[
-            (x + radius - 1, y + radius - 1),
-            (x + radius + 4, y + radius + 4),
-        ],
-    );
-}
-
 unsafe extern "system" fn edit_cue(
     hwnd: HWND,
     msg: u32,
@@ -666,7 +572,7 @@ unsafe fn font(height: i32, weight: u32) -> HFONT {
         DEFAULT_CHARSET as u32,
         0,
         0,
-        CLEARTYPE_QUALITY as u32,
+        CLEARTYPE_NATURAL_QUALITY,
         0,
         w!("Segoe UI"),
     )
@@ -680,6 +586,7 @@ pub const REMOVE_TILE: usize = 94;
 pub const WALLPAPER: usize = 98;
 pub const CLEAR_WALLPAPER: usize = 99;
 pub const RESTORE_SESSION: usize = 97;
+pub const DISCARD_BACKGROUND: usize = 89;
 pub const REOPEN: usize = 96;
 pub struct Controls {
     pub settings: Settings,
@@ -700,6 +607,7 @@ pub struct Controls {
     pub buttons: [HWND; 6],
     pub font: HFONT,
     hero_font: HFONT,
+    _graphics: icons::Session,
     pub dpi: i32,
 }
 
@@ -714,6 +622,7 @@ impl Drop for Controls {
 
 impl Controls {
     pub unsafe fn new() -> Result<Self, String> {
+        let graphics = icons::Session::new()?;
         SetProcessDPIAware();
         let instance = GetModuleHandleW(null());
         let class = w!("GGWebWindow");
@@ -802,7 +711,7 @@ impl Controls {
             return Err(error.to_string());
         }
         let dpi = GetDpiForWindow(frame).max(96) as i32;
-        let label_font = font(14 * dpi / 96, FW_NORMAL);
+        let label_font = font(15 * dpi / 96, FW_NORMAL);
         let hero_font = font(38 * dpi / 96, FW_SEMIBOLD);
         SetPropW(frame, w!("GG.HeroFont"), hero_font);
         SetPropW(frame, w!("GG.LabelFont"), label_font);
@@ -878,6 +787,7 @@ impl Controls {
             buttons,
             font: label_font,
             hero_font,
+            _graphics: graphics,
             dpi,
         };
         ui.apply_theme();
@@ -1083,6 +993,12 @@ impl Controls {
                 MF_STRING,
                 REOPEN,
                 w!("Вернуть закрытую вкладку    Ctrl+Shift+T"),
+            );
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                DISCARD_BACKGROUND,
+                w!("Выгрузить фоновые вкладки…"),
             );
             let checked =
                 preference_file().is_some_and(|p| p.with_file_name("restore-web").is_file());

@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 mod events;
 mod library;
+mod memory;
 use events::*;
 use gg_browser::{address, chrome::*};
 use std::{
@@ -97,6 +98,8 @@ enum Event {
     Changed(u64),
     Loading(u64, bool),
     Error(u64, String),
+    AudioChanged(u64),
+    Suspended(u64),
     NewTab(String),
     Popup(Popup),
     Close(u64),
@@ -151,6 +154,7 @@ struct Tab {
     pending: Option<Destination>,
     dormant: bool,
     creating: bool,
+    suspend_at: Option<std::time::Instant>,
     view: Option<View>,
 }
 struct Browser {
@@ -215,6 +219,7 @@ impl Browser {
             pending: None,
             dormant: false,
             creating: false,
+            suspend_at: None,
             view: None,
         });
         self.label(index, true);
@@ -222,7 +227,7 @@ impl Browser {
             self.select(index);
             self.ui.address_focus();
         } else {
-            self.layout();
+            self.ui.layout_tabs();
         }
         index
     }
@@ -233,19 +238,20 @@ impl Browser {
         if i >= self.tabs.len() {
             return;
         }
-        if self.active != i
-            && let Some(old) = self.tabs.get_mut(self.active)
+        let previous = self.active;
+        if previous != i
+            && let Some(old) = self.tabs.get_mut(previous)
         {
             let draft = value(self.ui.edit);
             old.draft = (draft != display_url(&old.url)).then_some(draft);
             if let Some(v) = &old.view {
                 let _ = v.visible(false);
             }
-        }
-        if self.active != i {
             title(self.ui.search, "");
         }
         self.active = i;
+        self.tabs[i].suspend_at = None;
+        self.background_idle(previous);
         self.wake();
         self.display();
         if let Some(v) = &self.tabs[i].view {
@@ -276,6 +282,7 @@ impl Browser {
         self.ui.start_page(home);
         self.layout();
         if let Some(v) = &t.view {
+            v.resume();
             let _ = v.visible(true);
         }
         self.navigation();
@@ -331,13 +338,8 @@ impl Browser {
             }
             self.closed.push_back(closed.url);
         }
-        if self
-            .tabs
-            .iter()
-            .all(|t| t.view.is_none() && t.pending.is_none() && !t.creating)
-        {
-            self.env = None;
-        }
+        self.release_environment();
+        self.arm_memory_timer();
         self.ui.tab_removed(i);
         if self.tabs.is_empty() {
             self.active = 0;
@@ -385,6 +387,17 @@ impl Browser {
         self.ui.tab_selected(self.active);
         self.layout();
     }
+    unsafe fn deferred_tab(&mut self, url: Option<String>) {
+        let i = self.tab(true);
+        if let Some(url) = url.and_then(|text| address(&text).ok()) {
+            let tab = &mut self.tabs[i];
+            tab.title = url.host_str().unwrap_or("Новая вкладка").into();
+            tab.url = url.into();
+            tab.dormant = true;
+            self.label(i, false);
+            self.ui.layout_tabs();
+        }
+    }
     unsafe fn navigate(&mut self, i: usize, input: String) {
         let url = match address(&input) {
             Ok(u) => u.to_string(),
@@ -394,6 +407,7 @@ impl Browser {
             }
         };
         let t = &mut self.tabs[i];
+        t.dormant = false;
         t.draft = None;
         t.url = url.clone();
         t.status = "Загрузка…".into();
@@ -574,12 +588,13 @@ impl Browser {
                 }
             }
             Event::Loading(id, loading) => {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    t.status = if loading { "Загрузка…" } else { "" }.into();
-                    if id == self.tabs[self.active].id {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.tabs[i].status = if loading { "Загрузка…" } else { "" }.into();
+                    if i == self.active {
                         self.feedback(&self.tabs[self.active].status);
                         self.layout();
                     }
+                    self.background_idle(i);
                 }
             }
             Event::Error(id, msg) => {
@@ -587,12 +602,15 @@ impl Browser {
                     self.fail(i, msg);
                 }
             }
-            Event::NewTab(url) => {
-                let i = self.tab(true);
-                self.navigate(i, url);
+            Event::AudioChanged(id) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.background_idle(i);
+                }
             }
+            Event::Suspended(id) => self.suspended(id),
+            Event::NewTab(url) => self.deferred_tab(Some(url)),
             Event::Popup(popup) => {
-                let i = self.tab(false);
+                let i = self.tab(true);
                 self.tabs[i].pending = Some(Destination::Popup(popup));
                 self.start(i);
             }
@@ -704,11 +722,9 @@ impl Browser {
                 if let Err(e) = self.refresh_tiles() {
                     self.feedback(&e.to_string());
                 }
-                let i = self.tab(false);
-                if let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
-                    self.navigate(i, url);
-                }
+                self.deferred_tab(self.ui.settings.start_url().map(str::to_owned));
             }
+            DISCARD_BACKGROUND => self.discard_background(),
             CLOSE_TAB => self.close(i),
             BRAND => {
                 let i = self.tab(false);
@@ -801,7 +817,11 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
         }
         match msg.message {
             options::OPTIONS_CHANGED => {
+                let previous = b.ui.settings.suspend_tabs;
                 b.ui.reload_settings();
+                if b.ui.settings.suspend_tabs != previous {
+                    b.update_memory_policy();
+                }
                 if b.tabs[b.active].view.is_none() {
                     b.tabs[b.active].draft = Some(value(b.ui.edit));
                     b.display();
@@ -832,6 +852,9 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
                 }
             }
             LAYOUT => b.layout(),
+            WM_TIMER if msg.hwnd == b.ui.frame && msg.wParam == memory::MEMORY_TIMER => {
+                b.memory_tick()
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let action = shortcut(msg.wParam as u16).or_else(|| {
                     (msg.wParam == VK_RETURN as usize)

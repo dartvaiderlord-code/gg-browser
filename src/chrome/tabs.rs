@@ -156,45 +156,55 @@ pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
     let p = Palette::current();
     let close = item.CtlID & 1 != 0;
     let selected = !GetPropW(item.hwndItem, SELECTED).is_null();
-    let hot = hovered(item.hwndItem) || item.itemState & ODS_SELECTED != 0;
-    let body = GetDlgItem(GetParent(item.hwndItem), item.CtlID as i32 - 1);
+    let hwnd = item.hwndItem;
+    let sibling = GetDlgItem(
+        GetParent(hwnd),
+        item.CtlID as i32 + if close { -1 } else { 1 },
+    );
+    let hot = hovered(hwnd);
+    let group_hot = hot || hovered(sibling);
     let base = if selected {
         p.paper
-    } else if close && hovered(body) {
+    } else if group_hot {
         p.hover
     } else {
         p.rail
     };
     let mut r = item.rcItem;
+    let scale = GetDpiForWindow(hwnd).max(96) as i32;
+    let s = |n| n * scale / 96;
+    let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
     FillRect(dc, &r, brush(dc, if close { base } else { p.rail }));
     if close {
-        if hot {
-            rounded(dc, r, 7, p.hover, None);
+        let pressed = GetCapture() == hwnd || item.itemState & ODS_SELECTED != 0;
+        InflateRect(&mut r, -s(2), -s(2));
+        if hot || pressed || focused {
+            rounded(
+                dc,
+                r,
+                s(14),
+                if selected && !pressed {
+                    p.hover
+                } else {
+                    p.line
+                },
+                focused.then_some(p.accent),
+            );
         }
-        cross(dc, r, p.muted);
-    } else {
-        let s = |n| n * GetDpiForWindow(item.hwndItem).max(96) as i32 / 96;
-        // Draw the whole background under the sibling close button.
-        if selected || hot {
-            rounded(dc, r, s(11), if selected { p.paper } else { p.hover }, None);
-        }
-        let state = RECT {
-            left: s(10),
-            right: s(14),
-            top: r.bottom / 2 - s(2),
-            bottom: r.bottom / 2 + s(2),
-        };
-        rounded(
+        icon(
             dc,
-            state,
-            s(4),
-            if selected { p.accent } else { p.muted },
-            None,
+            r,
+            CLOSE_TAB,
+            if hot || pressed { p.ink } else { p.muted },
         );
+    } else {
+        if selected || group_hot {
+            rounded(dc, r, s(13), base, None);
+        }
         SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, if selected { p.ink } else { p.muted });
-        r.left += s(22);
+        r.left += s(12);
         r.right -= s(29);
         DrawTextW(
             dc,
@@ -204,7 +214,7 @@ pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
     }
-    if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+    if !close && focused {
         InflateRect(&mut r, -3, -3);
         DrawFocusRect(dc, &r);
     }
@@ -284,6 +294,37 @@ unsafe extern "system" fn button_proc(
     _: usize,
     _: usize,
 ) -> isize {
+    let id = GetDlgCtrlID(hwnd) as usize;
+    let close = (FIRST..DIAL_BASE).contains(&id) && id & 1 != 0;
+    if close || id == NEW_TAB {
+        match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            WM_LBUTTONUP if GetCapture() == hwnd => {
+                ReleaseCapture();
+                let point = POINT {
+                    x: lp as i16 as i32,
+                    y: (lp >> 16) as i16 as i32,
+                };
+                let mut bounds = RECT::default();
+                GetClientRect(hwnd, &mut bounds);
+                if PtInRect(&bounds, point) != 0 {
+                    SendMessageW(GetParent(hwnd), WM_COMMAND, id, hwnd as isize);
+                }
+                return 0;
+            }
+            WM_CANCELMODE if GetCapture() == hwnd => {
+                ReleaseCapture();
+            }
+            WM_CAPTURECHANGED => {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            _ => {}
+        }
+    }
     let hover_changed = match msg {
         WM_MOUSEMOVE if !hovered(hwnd) => {
             let mut track = TRACKMOUSEEVENT {
@@ -311,9 +352,9 @@ unsafe extern "system" fn button_proc(
     };
     if hover_changed {
         InvalidateRect(hwnd, null(), 0);
-        if index(hwnd).is_some() && GetDlgCtrlID(hwnd) & 1 == 0 {
-            let close = GetDlgItem(GetParent(hwnd), GetDlgCtrlID(hwnd) + 1);
-            InvalidateRect(close, null(), 0);
+        if index(hwnd).is_some() {
+            let sibling = GetDlgItem(GetParent(hwnd), id as i32 + if close { -1 } else { 1 });
+            InvalidateRect(sibling, null(), 0);
         }
     }
     pointer(hwnd, msg, wp, lp).unwrap_or_else(|| DefSubclassProc(hwnd, msg, wp, lp))

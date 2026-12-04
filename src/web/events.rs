@@ -127,6 +127,16 @@ pub(super) unsafe fn install(
         })),
         &mut token,
     )?;
+    if let Ok(audio) = core.cast::<ICoreWebView2_8>() {
+        let q = queue.clone();
+        audio.add_IsDocumentPlayingAudioChanged(
+            &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |_, _| {
+                q.send(Event::AudioChanged(id));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
     let frame = queue.frame;
     view.controller.add_AcceleratorKeyPressed(
         &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {

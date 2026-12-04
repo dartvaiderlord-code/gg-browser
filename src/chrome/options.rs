@@ -8,6 +8,7 @@ const HOME_CHOICE: i32 = 101;
 const SITE: i32 = 102;
 const ENGINE: i32 = 103;
 const ADS: i32 = 104;
+const SUSPEND: i32 = 105;
 const FIELDS: i32 = 110;
 const HINT: i32 = 122;
 thread_local! {static WINDOW:Cell<HWND>=const{Cell::new(null_mut())};}
@@ -50,6 +51,7 @@ unsafe fn save(hwnd: HWND) -> Result<(), String> {
         site: value(get(SITE)),
         search: Search::ALL[selection(ENGINE).clamp(0, 3) as usize],
         block_ads: checked(ADS),
+        suspend_tabs: checked(SUSPEND),
         shortcuts: std::array::from_fn(|i| Shortcut {
             name: value(get(FIELDS + i as i32 * 2)),
             url: value(get(FIELDS + i as i32 * 2 + 1)),
@@ -128,7 +130,7 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         left: 0,
         top: 0,
         right: scale(576),
-        bottom: scale(470),
+        bottom: scale(500),
     };
     let style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
     AdjustWindowRectEx(&mut rect, style, 0, WS_EX_CONTROLPARENT);
@@ -256,14 +258,25 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         29,
     );
     SendMessageW(adblock, BM_SETCHECK, cfg.block_ads as usize, 0);
-    child(w!("STATIC"), "", 0, HINT, 22, 378, 532, 26);
+    let suspend = child(
+        w!("BUTTON"),
+        "Приостанавливать неактивные вкладки без звука",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        SUSPEND,
+        22,
+        375,
+        530,
+        29,
+    );
+    SendMessageW(suspend, BM_SETCHECK, cfg.suspend_tabs as usize, 0);
+    child(w!("STATIC"), "", 0, HINT, 22, 410, 532, 26);
     child(
         w!("BUTTON"),
         "Отмена",
         WS_TABSTOP,
         IDCANCEL,
         319,
-        418,
+        448,
         107,
         33,
     );
@@ -273,7 +286,7 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         IDOK,
         437,
-        418,
+        448,
         117,
         33,
     );

@@ -84,6 +84,7 @@ pub struct Settings {
     pub site: String,
     pub search: Search,
     pub block_ads: bool,
+    pub suspend_tabs: bool,
     pub shortcuts: [Shortcut; 4],
 }
 impl Default for Settings {
@@ -93,6 +94,7 @@ impl Default for Settings {
             site: String::new(),
             search: Search::Google,
             block_ads: true,
+            suspend_tabs: true,
             shortcuts: [
                 ("Википедия", "https://ru.wikipedia.org/"),
                 ("YouTube", "https://www.youtube.com/"),

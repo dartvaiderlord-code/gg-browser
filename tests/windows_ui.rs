@@ -99,12 +99,15 @@ fn webview2_navigation() {
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let pages = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
+    let heartbeat = Arc::new(AtomicUsize::new(0));
+    let heartbeat_queries = heartbeat.clone();
     let received_pages = pages.clone();
     let observed = requests.clone();
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
             let observed = observed.clone();
             let received_pages = received_pages.clone();
+            let heartbeat_queries = heartbeat_queries.clone();
             thread::spawn(move || {
                 let mut socket = socket;
                 let mut lines = BufReader::new(&socket).lines();
@@ -119,6 +122,12 @@ fn webview2_navigation() {
                 let (mime, body) = if request.starts_with("GET /ad.js ") {
                     observed.fetch_add(1, Ordering::SeqCst);
                     ("text/javascript", "window.adAssetRan=true")
+                } else if request.starts_with("GET /heartbeat ") {
+                    heartbeat_queries.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "text/html",
+                        "<title>Pulse 0</title><script>let beat=0;setInterval(()=>document.title='Pulse '+(++beat),250)</script>",
+                    )
                 } else {
                     received_pages.fetch_add(1, Ordering::SeqCst);
                     (
@@ -193,9 +202,11 @@ fn webview2_navigation() {
         wait_title("Ad allowed");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
-        wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
+        wait_for(|| (text(GetDlgItem(frame, 258)) == "Новая вкладка").then_some(()));
+        assert!(text(frame).contains("Ad allowed"));
         SendMessageW(GetDlgItem(frame, 259), BM_CLICK, 0, 0);
-        wait_for(|| text(frame).contains("Ad allowed").then_some(()));
+        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 258)) == 0).then_some(()));
+        assert!(text(frame).contains("Ad allowed"));
         use gg_browser::chrome::{ACTION, REOPEN, RESTORE_SESSION, SAVE_BOOKMARK, SAVE_TILE};
         for (command, folder) in [(SAVE_TILE, "Dial"), (SAVE_BOOKMARK, "Bookmarks")] {
             PostMessageW(frame, ACTION, command, 0);
@@ -212,6 +223,56 @@ fn webview2_navigation() {
         wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
         PostMessageW(frame, ACTION, REOPEN, 0);
         wait_title("Ad allowed");
+        // Close the empty placeholder left after the last original tab was closed.
+        SendMessageW(GetDlgItem(frame, 257), BM_CLICK, 0, 0);
+        wait_for(|| {
+            text(GetDlgItem(frame, 256))
+                .contains("Ad allowed")
+                .then_some(())
+        });
+        // A quiet background page stops running timers, then resumes with its live state.
+        SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
+        let tab = wait_for(|| {
+            let tab = GetDlgItem(frame, 258);
+            (text(tab) == "Новая вкладка").then_some(tab)
+        });
+        SendMessageW(tab, BM_CLICK, 0, 0);
+        wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
+        let heartbeat_url = format!(
+            "{}heartbeat",
+            String::from_utf16_lossy(&url[..url.len() - 1])
+        );
+        let heartbeat_url: Vec<u16> = heartbeat_url.encode_utf16().chain([0]).collect();
+        SendMessageW(edit, WM_SETTEXT, 0, heartbeat_url.as_ptr() as LPARAM);
+        SendMessageW(GetDlgItem(frame, 5), BM_CLICK, 0, 0);
+        wait_title("Pulse 1");
+        SendMessageW(GetDlgItem(frame, 256), BM_CLICK, 0, 0);
+        wait_title("Ad allowed");
+        thread::sleep(Duration::from_secs(33));
+        let paused = text(tab);
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(text(tab), paused, "hidden page timers should be suspended");
+        SendMessageW(tab, BM_CLICK, 0, 0);
+        wait_for(|| (text(tab) != paused && text(tab).starts_with("Pulse")).then_some(()));
+        assert_eq!(
+            heartbeat.load(Ordering::SeqCst),
+            1,
+            "resume keeps the document"
+        );
+        // A confirmed manual unload releases the controller and reloads the address on demand.
+        SendMessageW(GetDlgItem(frame, 256), BM_CLICK, 0, 0);
+        wait_title("Ad allowed");
+        PostMessageW(frame, ACTION, gg_browser::chrome::DISCARD_BACKGROUND, 0);
+        let confirm = wait_for(|| find_window(w!("#32770"), Some(app.0.id()), "Выгрузить фоновые"));
+        PostMessageW(confirm, WM_COMMAND, IDOK as usize, 0);
+        wait_for(|| {
+            text(GetDlgItem(frame, 9))
+                .starts_with("Выгружено")
+                .then_some(())
+        });
+        assert_eq!(heartbeat.load(Ordering::SeqCst), 1);
+        SendMessageW(tab, BM_CLICK, 0, 0);
+        wait_for(|| (heartbeat.load(Ordering::SeqCst) == 2).then_some(()));
         PostMessageW(frame, WM_CLOSE, 0, 0);
     }
     wait_for(|| app.0.try_wait().unwrap());
@@ -249,6 +310,14 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
         wait_for(|| (text(GetDlgItem(frame, 256)) == "Новая вкладка").then_some(()));
         SendMessageW(GetDlgItem(frame, 258), WM_MBUTTONUP, 0, 0);
         wait_for(|| (IsWindowVisible(GetDlgItem(frame, 258)) == 0).then_some(()));
+        // The mouse path for + keeps both the selected tab and the address draft.
+        let plus = GetDlgItem(frame, 16);
+        let at_center = 16 | (16 << 16);
+        SendMessageW(plus, WM_LBUTTONDOWN, 1, at_center);
+        SendMessageW(plus, WM_LBUTTONUP, 0, at_center);
+        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 258)) != 0).then_some(()));
+        assert!(!GetPropW(GetDlgItem(frame, 256), w!("GG.TabSelected")).is_null());
+        assert_eq!(text(edit), "draft address");
         let add = (DIAL_BASE + 4) as i32;
         wait_for(|| (text(GetDlgItem(frame, add)) == "Добавить сайт").then_some(()));
         SendMessageW(GetDlgItem(frame, add), BM_CLICK, 0, 0);

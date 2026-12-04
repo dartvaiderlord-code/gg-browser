@@ -315,15 +315,16 @@ fn webview2_navigation() {
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!(
-        "http://gg-browser.test:{}/",
-        listener.local_addr().unwrap().port()
-    );
+    let proxy = listener.local_addr().unwrap();
+    let url = format!("http://gg-browser.test:{}/", proxy.port());
+    let pages = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
+    let received_pages = pages.clone();
     let observed = requests.clone();
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
             let observed = observed.clone();
+            let received_pages = received_pages.clone();
             thread::spawn(move || {
                 let mut socket = socket;
                 let mut lines = BufReader::new(&socket).lines();
@@ -335,13 +336,27 @@ fn webview2_navigation() {
                         break;
                     }
                 }
-                let (mime, body) = if request.starts_with("GET /ad.js ") {
+                // An explicit loopback proxy serves both HTTP origins without DNS.
+                let Some(url) = request
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|u| url::Url::parse(u).ok())
+                else {
+                    return;
+                };
+                let (mime, body) = if url.host_str() == Some("ads.ad-delivery.net")
+                    && url.path() == "/ad.js"
+                {
                     observed.fetch_add(1, Ordering::SeqCst);
                     ("text/javascript", "window.adAssetRan=true")
                 } else {
+                    if url.host_str() != Some("gg-browser.test") {
+                        return;
+                    }
+                    received_pages.fetch_add(1, Ordering::SeqCst);
                     (
                         "text/html",
-                        r#"<style>#grid{display:grid}</style><div id=grid></div><canvas id=c></canvas><script>
+                        r#"<title>Page loaded</title><style>#grid{display:grid}</style><div id=grid></div><canvas id=c></canvas><script>
                     if (getComputedStyle(grid).display==='grid' && c.getContext('2d')) {
                         const ad = document.createElement('script');
                         ad.onload = () => document.title = window.adAssetRan ? 'Ad allowed' : 'Missing script';
@@ -363,7 +378,10 @@ fn webview2_navigation() {
     let dir = std::env::temp_dir().join(format!("gg-web-runtime-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut app = App(Command::new(browser_exe())
-        .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", r#"--no-proxy-server --host-resolver-rules="MAP gg-browser.test 127.0.0.1, MAP ads.ad-delivery.net 127.0.0.1""#)
+        .env(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            format!("--proxy-server=http://{proxy}"),
+        )
         .arg("--web")
         .env("LOCALAPPDATA", &dir)
         .spawn()
@@ -374,15 +392,24 @@ fn webview2_navigation() {
         let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
         SendMessageW(edit, WM_SETTEXT, 0, url.as_ptr() as LPARAM);
         SendMessageW(GetDlgItem(frame, 5), BM_CLICK, 0, 0);
-        let until = Instant::now() + Duration::from_secs(90);
-        while !text(frame).contains("Ad blocked") {
-            assert!(
-                Instant::now() < until,
-                "WebView2 navigation timed out: {}",
-                text(GetDlgItem(frame, 9))
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
+        let wait_title = |expected: &str| {
+            let until = Instant::now() + Duration::from_secs(90);
+            while !text(frame).contains(expected) {
+                if Instant::now() >= until {
+                    let diagnostic = format!(
+                        "Expected {expected}, title={}, status={}, pages={}, ad requests={}",
+                        text(frame),
+                        text(GetDlgItem(frame, 9)),
+                        pages.load(Ordering::SeqCst),
+                        requests.load(Ordering::SeqCst)
+                    );
+                    eprintln!("::error::{diagnostic}");
+                    panic!("{diagnostic}");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        wait_title("Ad blocked");
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         assert!(dir.join("GG Browser/WebView2").exists());
         PostMessageW(
@@ -396,7 +423,7 @@ fn webview2_navigation() {
         SendMessageW(GetDlgItem(dialog, 104), BM_CLICK, 0, 0);
         SendMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
         SendMessageW(GetDlgItem(frame, 4), BM_CLICK, 0, 0);
-        wait_for(|| text(frame).contains("Ad allowed").then_some(()));
+        wait_title("Ad allowed");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         SendMessageW(GetDlgItem(frame, 16), BM_CLICK, 0, 0);
         wait_for(|| text(frame).contains("Новая вкладка").then_some(()));

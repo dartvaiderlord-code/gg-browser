@@ -13,6 +13,8 @@ pub(super) unsafe fn shortcut(key: u16) -> Option<usize> {
     let down = |k: u16| GetKeyState(k as i32) < 0;
     Some(match key {
         0x4c if down(VK_CONTROL) => FOCUS_ADDRESS,
+        0x44 if down(VK_CONTROL) => SAVE_BOOKMARK,
+        0x54 if down(VK_CONTROL) && down(VK_SHIFT) => REOPEN,
         0x54 if down(VK_CONTROL) => NEW_TAB,
         0x57 if down(VK_CONTROL) => CLOSE_TAB,
         VK_TAB if down(VK_CONTROL) => {

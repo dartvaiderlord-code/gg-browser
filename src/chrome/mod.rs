@@ -441,9 +441,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
     }
 }
 
+pub const BOOKMARKS: usize = 90;
+pub const SAVE_BOOKMARK: usize = 91;
+pub const SAVE_TILE: usize = 92;
+pub const REMOVE_BOOKMARK: usize = 93;
+pub const REMOVE_TILE: usize = 94;
+pub const MORE_TILES: usize = 95;
+pub const RESTORE_SESSION: usize = 97;
+pub const REOPEN: usize = 96;
 pub struct Controls {
     pub settings: Settings,
     dial: [HWND; 4],
+    more_tiles: HWND,
+    pub extra_tiles: Vec<crate::settings::Shortcut>,
+    pub dial_page: usize,
     pub frame: HWND,
     pub mode: Mode,
     pub mode_button: HWND,
@@ -564,6 +575,8 @@ impl Controls {
         for h in dial.into_iter().chain([home_label]) {
             ShowWindow(h, SW_HIDE);
         }
+        let more_tiles = child(w!("BUTTON"), "Ещё сайты…", WS_TABSTOP, MORE_TILES);
+        ShowWindow(more_tiles, SW_HIDE);
         let banner = child(
             w!("STATIC"),
             "Пиратский трактир — Каюта капитана",
@@ -710,12 +723,16 @@ impl Controls {
         ShowWindow(banner, SW_HIDE);
         ShowWindow(query, SW_HIDE);
         ShowWindow(submit, SW_HIDE);
+        SendMessageW(more_tiles, WM_SETFONT, font as usize, 0);
         for h in dial {
             SendMessageW(h, WM_SETFONT, font as usize, 0);
         }
         Ok(Self {
             settings,
             dial,
+            more_tiles,
+            extra_tiles: Vec::new(),
+            dial_page: 0,
             frame,
             mode,
             mode_button,
@@ -735,7 +752,25 @@ impl Controls {
         })
     }
 
+    pub fn tiles(&self) -> &[crate::settings::Shortcut] {
+        if self.dial_page == 0 {
+            &self.settings.shortcuts
+        } else {
+            self.extra_tiles
+                .chunks(4)
+                .nth(self.dial_page - 1)
+                .unwrap_or_default()
+        }
+    }
     pub unsafe fn start_page(&self, home: bool) {
+        ShowWindow(
+            self.more_tiles,
+            if home && !self.extra_tiles.is_empty() && self.settings.home == Home::Dial {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
         ShowWindow(self.home_label, if home { SW_SHOW } else { SW_HIDE });
         ShowWindow(
             self.banner,
@@ -745,12 +780,23 @@ impl Controls {
                 SW_HIDE
             },
         );
+        title(
+            self.more_tiles,
+            &format!(
+                "Следующая страница  →     {} / {}",
+                self.dial_page + 1,
+                self.extra_tiles.len().div_ceil(4) + 1
+            ),
+        );
         for (i, h) in self.dial.iter().enumerate() {
+            if let Some(tile) = self.tiles().get(i) {
+                title(*h, &tile.name);
+            }
             ShowWindow(
                 *h,
                 if home
                     && self.settings.home == Home::Dial
-                    && !self.settings.shortcuts[i].url.is_empty()
+                    && self.tiles().get(i).is_some_and(|t| !t.url.is_empty())
                 {
                     SW_SHOW
                 } else {
@@ -815,9 +861,9 @@ impl Controls {
                 s(33),
                 s(32),
             );
+            place(self.more_tiles, left, y + s(213), width, s(28));
             let count = self
-                .settings
-                .shortcuts
+                .tiles()
                 .iter()
                 .filter(|s| !s.url.is_empty())
                 .count()
@@ -825,7 +871,7 @@ impl Controls {
             let tile = (width - s(8) * (count - 1)) / count;
             let mut x = left;
             for (i, h) in self.dial.iter().enumerate() {
-                if !self.settings.shortcuts[i].url.is_empty() {
+                if self.tiles().get(i).is_some_and(|t| !t.url.is_empty()) {
                     place(*h, x, y + s(169), tile, s(39));
                     x += tile + s(8);
                 }
@@ -896,6 +942,45 @@ impl Controls {
     pub unsafe fn menu(&self, points: i32) {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, options::OPTIONS, w!("Настройки…"));
+        if self.mode == Mode::Web {
+            for (name, commands) in [
+                (
+                    "Закладки",
+                    &[
+                        (BOOKMARKS, "Открыть закладку…"),
+                        (SAVE_BOOKMARK, "Добавить текущий сайт    Ctrl+D"),
+                        (REMOVE_BOOKMARK, "Удалить закладку…"),
+                    ][..],
+                ),
+                (
+                    "Экспресс-панель",
+                    &[
+                        (SAVE_TILE, "Добавить текущий сайт"),
+                        (REMOVE_TILE, "Удалить дополнительный ярлык…"),
+                    ][..],
+                ),
+            ] {
+                let submenu = CreatePopupMenu();
+                for &(id, label) in commands {
+                    AppendMenuW(submenu, MF_STRING, id, wide(label).as_ptr());
+                }
+                AppendMenuW(menu, MF_POPUP, submenu as usize, wide(name).as_ptr());
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                REOPEN,
+                w!("Вернуть закрытую вкладку    Ctrl+Shift+T"),
+            );
+            let checked =
+                preference_file().is_some_and(|p| p.with_file_name("restore-web").is_file());
+            AppendMenuW(
+                menu,
+                if checked { MF_CHECKED } else { MF_STRING },
+                RESTORE_SESSION,
+                w!("Восстанавливать вкладки при запуске"),
+            );
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         for (id, label, flags) in [
             (

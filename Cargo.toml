@@ -1,6 +1,6 @@
 [package]
 name = "gg-browser"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.93"
 description = "A lightweight native Windows browser for reading the text web"

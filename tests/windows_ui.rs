@@ -415,6 +415,22 @@ fn webview2_navigation() {
         wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
         SendMessageW(GetDlgItem(frame, 17), BM_CLICK, 0, 0);
         wait_for(|| text(frame).contains("Ad allowed").then_some(()));
+        use gg_browser::chrome::{ACTION, REOPEN, RESTORE_SESSION, SAVE_BOOKMARK, SAVE_TILE};
+        for (command, folder) in [(SAVE_TILE, "Dial"), (SAVE_BOOKMARK, "Bookmarks")] {
+            PostMessageW(frame, ACTION, command, 0);
+            let dir = profile.join(folder);
+            wait_for(|| {
+                std::fs::read_dir(&dir).ok()?.find_map(|f| {
+                    let p = f.ok()?.path();
+                    (p.extension()?.to_str()? == "json").then_some(())
+                })
+            });
+        }
+        PostMessageW(frame, ACTION, RESTORE_SESSION, 0);
+        SendMessageW(GetDlgItem(frame, 17), BM_CLICK, 0, 0);
+        wait_for(|| text(frame).contains("Новая вкладка").then_some(()));
+        PostMessageW(frame, ACTION, REOPEN, 0);
+        wait_title("Ad allowed");
         PostMessageW(frame, WM_CLOSE, 0, 0);
     }
     wait_for(|| app.0.try_wait().unwrap());
@@ -521,4 +537,54 @@ fn settings_shortcuts_reader_links_and_restart() {
         wait_for(|| next.0.try_wait().unwrap());
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restores_background_sites_without_creating_webview() {
+    use gg_browser::chrome::{ACTION, MORE_TILES, RESTORE_SESSION};
+    let dir = std::env::temp_dir().join(format!("gg-comfort-{}", std::process::id()));
+    let profile = dir.join("GG Browser");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(profile.join("Dial")).unwrap();
+    std::fs::write(profile.join("restore-web"), "1").unwrap();
+    std::fs::write(
+        profile.join("web-session.json"),
+        r#"[1,[["https://example.org/","Saved site"],["",""]]]"#,
+    )
+    .unwrap();
+    for i in 0..7 {
+        std::fs::write(
+            profile.join(format!("Dial/{i}.json")),
+            format!(r#"{{"name":"Site {i}","url":"https://example.org/{i}"}}"#),
+        )
+        .unwrap();
+    }
+    let mut app = App(Command::new(browser_exe())
+        .arg("--web")
+        .env("LOCALAPPDATA", &dir)
+        .spawn()
+        .unwrap());
+    unsafe {
+        let frame = wait_for(|| find_window(w!("GGWebWindow"), Some(app.0.id()), "Новая вкладка"));
+        assert_eq!(
+            SendMessageW(
+                GetDlgItem(frame, 19),
+                windows_sys::Win32::UI::Controls::TCM_GETITEMCOUNT,
+                0,
+                0
+            ),
+            2
+        );
+        for expected in ["Site 0", "Site 4", "Википедия"] {
+            SendMessageW(GetDlgItem(frame, MORE_TILES as i32), BM_CLICK, 0, 0);
+            wait_for(|| (text(GetDlgItem(frame, 80)) == expected).then_some(()));
+        }
+        assert!(!profile.join("WebView2").exists());
+        PostMessageW(frame, ACTION, RESTORE_SESSION, 0);
+        wait_for(|| (!profile.join("restore-web").exists()).then_some(()));
+        PostMessageW(frame, WM_CLOSE, 0, 0);
+    }
+    wait_for(|| app.0.try_wait().unwrap());
+    assert!(!profile.join("web-session.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }

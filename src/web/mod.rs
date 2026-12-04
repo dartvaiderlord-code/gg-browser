@@ -1,6 +1,7 @@
 //! The native home needs no runtime. COM events are delivered back to the owning UI loop.
 #![allow(unsafe_op_in_unsafe_fn)]
 mod events;
+mod library;
 use events::*;
 use gg_browser::{address, chrome::*};
 use std::{
@@ -99,6 +100,7 @@ struct Tab {
     status: String,
     draft: Option<String>,
     pending: Option<Destination>,
+    dormant: bool,
     creating: bool,
     view: Option<View>,
 }
@@ -108,12 +110,50 @@ struct Browser {
     tabs: Vec<Tab>,
     active: usize,
     next: u64,
+    closed: VecDeque<String>,
     env: Option<ICoreWebView2Environment>,
     starting: bool,
     com: bool,
     points: i32,
 }
 impl Browser {
+    fn save_session(&self) -> std::io::Result<()> {
+        let tabs: Vec<_> = self.tabs.iter().map(|t| (&t.url, &t.title)).collect();
+        let path = library::profile()?.join("web-session.json");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_vec(&(self.active, tabs))?)?;
+        std::fs::rename(tmp, path)
+    }
+    unsafe fn restore(&mut self) -> bool {
+        let Some(data) = library::profile()
+            .ok()
+            .and_then(|p| std::fs::read(p.join("web-session.json")).ok())
+        else {
+            return false;
+        };
+        let Ok((active, tabs)) = serde_json::from_slice::<(usize, Vec<(String, String)>)>(&data)
+        else {
+            return false;
+        };
+        if tabs.is_empty() {
+            return false;
+        }
+        for (url, title) in tabs {
+            let i = self.tab(true);
+            if let Ok(url) = url::Url::parse(&url)
+                .map_err(|_| ())
+                .and_then(|u| gg_browser::web_url(u).map_err(|_| ()))
+            {
+                self.tabs[i].url = url.into();
+                self.tabs[i].title = title;
+                self.tabs[i].dormant = true;
+                self.label(i, false);
+            }
+        }
+        self.active = active.min(self.tabs.len() - 1);
+        self.select(self.active);
+        true
+    }
     unsafe fn tab(&mut self, background: bool) -> usize {
         let index = self.tabs.len();
         self.next += 1;
@@ -124,6 +164,7 @@ impl Browser {
             status: String::new(),
             draft: None,
             pending: None,
+            dormant: false,
             creating: false,
             view: None,
         });
@@ -153,12 +194,25 @@ impl Browser {
             }
         }
         self.active = i;
+        self.wake();
         self.display();
         if let Some(v) = &self.tabs[i].view {
             let _ = v
                 .controller
                 .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
+    }
+    unsafe fn wake(&mut self) {
+        let t = &mut self.tabs[self.active];
+        if std::mem::take(&mut t.dormant) {
+            let url = t.url.clone();
+            self.navigate(self.active, url);
+        }
+    }
+    fn refresh_tiles(&mut self) -> std::io::Result<()> {
+        self.ui.extra_tiles = library::read("Dial")?;
+        self.ui.dial_page = self.ui.dial_page.min(self.ui.extra_tiles.len().div_ceil(4));
+        Ok(())
     }
     unsafe fn display(&self) {
         let t = &self.tabs[self.active];
@@ -213,7 +267,13 @@ impl Browser {
     }
     unsafe fn close(&mut self, i: usize) {
         let active_id = self.tabs[self.active].id;
-        self.tabs.remove(i);
+        let closed = self.tabs.remove(i);
+        if !closed.url.is_empty() {
+            if self.closed.len() == 32 {
+                self.closed.pop_front();
+            }
+            self.closed.push_back(closed.url);
+        }
         if self
             .tabs
             .iter()
@@ -235,6 +295,7 @@ impl Browser {
             .iter()
             .position(|t| t.id == active_id)
             .unwrap_or(i.min(self.tabs.len() - 1));
+        self.wake();
         self.display();
     }
     unsafe fn navigate(&mut self, i: usize, input: String) {
@@ -451,6 +512,55 @@ impl Browser {
             }
         }
     }
+    unsafe fn saved_links(&mut self, action: usize) -> std::io::Result<()> {
+        let folder = if matches!(action, SAVE_TILE | REMOVE_TILE) {
+            "Dial"
+        } else {
+            "Bookmarks"
+        };
+        if matches!(action, SAVE_TILE | SAVE_BOOKMARK) {
+            let t = &self.tabs[self.active];
+            let Some(url) = url::Url::parse(&t.url)
+                .ok()
+                .and_then(|u| gg_browser::web_url(u).ok())
+            else {
+                self.feedback("Сначала откройте сайт");
+                return Ok(());
+            };
+            library::save(
+                folder,
+                &gg_browser::settings::Shortcut {
+                    name: t.title.clone(),
+                    url: url.into(),
+                },
+            )?;
+            if action == SAVE_TILE {
+                self.refresh_tiles()?;
+            }
+            self.feedback(if action == SAVE_TILE {
+                "Сайт добавлен на экспресс-панель"
+            } else {
+                "Закладка сохранена"
+            });
+            return Ok(());
+        }
+        let links = library::read(folder)?;
+        if links.is_empty() {
+            self.feedback(if folder=="Dial" {"Чтобы добавить сайт, откройте его и выберите в меню «Добавить сайт на экспресс-панель»"} else {"Закладок пока нет. Откройте сайт и нажмите Ctrl+D"});
+        } else if let Some(i) = library::choose(self.ui.frame, &links) {
+            let url = &links[i].url;
+            if matches!(action, REMOVE_BOOKMARK | REMOVE_TILE) {
+                library::remove(folder, url)?;
+                if action == REMOVE_TILE {
+                    self.refresh_tiles()?;
+                    self.display();
+                }
+            } else {
+                self.navigate(self.active, url.clone());
+            }
+        }
+        Ok(())
+    }
     unsafe fn action(&mut self, action: usize) -> WinResult<()> {
         let i = self.active;
         match action {
@@ -458,21 +568,44 @@ impl Browser {
                 Ok(url) => self.navigate(i, url.into()),
                 Err(e) => self.feedback(&e),
             },
+            RESTORE_SESSION => {
+                if let Err(e) = library::toggle_restore() {
+                    self.feedback(&e.to_string());
+                }
+            }
+            MORE_TILES => {
+                self.ui.dial_page =
+                    (self.ui.dial_page + 1) % (self.ui.extra_tiles.len().div_ceil(4) + 1);
+                self.display();
+            }
+            REOPEN => {
+                if let Some(url) = self.closed.pop_back() {
+                    let tab = self.tab(false);
+                    self.navigate(tab, url);
+                }
+            }
+            SAVE_TILE | SAVE_BOOKMARK | BOOKMARKS | REMOVE_BOOKMARK | REMOVE_TILE => {
+                if let Err(e) = self.saved_links(action) {
+                    self.feedback(&e.to_string());
+                }
+            }
             options::OPTIONS => {
                 if let Err(e) = options::show(&self.ui) {
                     message(&e);
                 }
             }
-            id if (options::DIAL_BASE..options::DIAL_BASE + 4).contains(&id) => self.navigate(
-                i,
-                self.ui.settings.shortcuts[id - options::DIAL_BASE]
-                    .url
-                    .clone(),
-            ),
+            id if (options::DIAL_BASE..options::DIAL_BASE + 4).contains(&id) => {
+                if let Some(tile) = self.ui.tiles().get(id - options::DIAL_BASE) {
+                    self.navigate(i, tile.url.clone());
+                }
+            }
             RELOAD if self.tabs[i].view.is_none() && !self.tabs[i].url.is_empty() => {
                 self.navigate(i, self.tabs[i].url.clone())
             }
             NEW_TAB => {
+                if let Err(e) = self.refresh_tiles() {
+                    self.feedback(&e.to_string());
+                }
                 let i = self.tab(false);
                 if let Some(url) = self.ui.settings.start_url().map(str::to_owned) {
                     self.navigate(i, url);
@@ -550,15 +683,20 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
         tabs: vec![],
         active: 0,
         next: 0,
+        closed: VecDeque::new(),
         env: None,
         starting: false,
         com: false,
         points,
     };
-    b.tab(false);
+    b.refresh_tiles().map_err(|e| e.to_string())?;
+    let restored = input.is_none() && library::restore_enabled() && b.restore();
+    if !restored {
+        b.tab(false);
+    }
     ShowWindow(b.ui.frame, SW_SHOW);
     b.ui.address_focus();
-    if let Some(url) = input.or_else(|| b.ui.settings.start_url().map(str::to_owned)) {
+    if !restored && let Some(url) = input.or_else(|| b.ui.settings.start_url().map(str::to_owned)) {
         b.navigate(0, url);
     }
     let mut msg = MSG::default();
@@ -611,6 +749,11 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
                 DispatchMessageW(&msg);
             }
         }
+    }
+    if library::restore_enabled()
+        && let Err(e) = b.save_session()
+    {
+        message(&e.to_string());
     }
     b.tabs.clear();
     b.env = None;

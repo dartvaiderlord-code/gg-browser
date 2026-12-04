@@ -529,7 +529,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC) {
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, p.ink);
                 let mark = if THEME.get() == Theme::Pirate {
-                    w!("☠  GG Browser")
+                    w!("Пиратский трактир")
                 } else {
                     w!("GG Browser")
                 };

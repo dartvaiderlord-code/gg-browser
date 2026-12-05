@@ -479,10 +479,32 @@ fn restores_background_sites_without_creating_webview() {
             });
         }
         wait_for(|| (!GetPropW(frame, w!("GG.DialWallpaper")).is_null()).then_some(()));
-        PostMessageW(frame, ACTION, gg_browser::chrome::CLEAR_WALLPAPER, 0);
-        wait_for(|| {
-            (!wallpaper.exists() && GetPropW(frame, w!("GG.DialWallpaper")).is_null()).then_some(())
+        PostMessageW(frame, ACTION, gg_browser::chrome::options::OPTIONS, 0);
+        let page = wait_for(|| {
+            let page = FindWindowExW(frame, null_mut(), w!("GGBrowserSettings"), null());
+            (IsWindowVisible(page) != 0).then_some(page)
         });
+        let theme = GetDlgItem(page, 115);
+        assert_eq!(SendMessageW(theme, CB_GETCOUNT, 0, 0), 3);
+        for (selection, saved) in [(1, "light"), (2, "dark"), (0, "pirate")] {
+            SendMessageW(theme, CB_SETCURSEL, selection, 0);
+            SendMessageW(
+                page,
+                WM_COMMAND,
+                115 | ((CBN_SELCHANGE as usize) << 16),
+                theme as LPARAM,
+            );
+            wait_for(|| {
+                std::fs::read_to_string(profile.join("appearance"))
+                    .ok()
+                    .filter(|value| value == &format!("{saved} 13\n"))
+            });
+        }
+        SendMessageW(GetDlgItem(page, 117), BM_CLICK, 0, 0);
+        wait_for(|| (!wallpaper.exists()).then_some(()));
+        SendMessageW(GetDlgItem(frame, 261), BM_CLICK, 0, 0);
+        wait_for(|| (IsWindowVisible(page) == 0).then_some(()));
+        assert!(GetPropW(frame, w!("GG.DialWallpaper")).is_null());
         SetWindowPos(frame, null_mut(), 0, 0, 550, 320, SWP_NOMOVE | SWP_NOZORDER);
         let bar = GetDlgItem(frame, 95);
         wait_for(|| (IsWindowVisible(bar) != 0).then_some(()));

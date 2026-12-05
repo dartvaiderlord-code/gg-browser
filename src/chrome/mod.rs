@@ -87,6 +87,12 @@ pub enum Theme {
     Light,
 }
 
+const THEMES: [(Theme, usize, &str); 3] = [
+    (Theme::Pirate, PIRATE, "Пиратский трактир"),
+    (Theme::Light, LIGHT, "Светлая"),
+    (Theme::Dark, DARK, "Тёмная"),
+];
+
 impl Palette {
     fn current() -> Self {
         match THEME.get() {
@@ -682,7 +688,7 @@ impl Controls {
         wallpaper::load();
         let plus = button("Новая вкладка", NEW_TAB);
         let overflow = button("Все вкладки", OVERFLOW);
-        let star = button("Добавить в закладки", STAR);
+        let star = button("Закладки", STAR);
         let search_go = button("Поиск", HOME_SEARCH);
         let customize = button("Оформление экспресс-панели", CUSTOMIZE);
         let buttons = [
@@ -770,7 +776,7 @@ impl Controls {
             (buttons[3], w!("Обновить (F5)")),
             (buttons[4], w!("Перейти (Enter)")),
             (buttons[5], w!("Меню браузера")),
-            (star, w!("Добавить в закладки (Ctrl+D)")),
+            (star, w!("Закладки")),
         ] {
             let tool = TTTOOLINFOW {
                 cbSize: size_of::<TTTOOLINFOW>() as u32,
@@ -855,7 +861,6 @@ impl Controls {
         for hwnd in [self.search, self.search_go, self.customize] {
             ShowWindow(hwnd, if dial { SW_SHOW } else { SW_HIDE });
         }
-        EnableWindow(self.star, (!home && !settings) as i32);
         InvalidateRect(self.frame, null(), 0);
     }
 
@@ -969,16 +974,43 @@ impl Controls {
     pub unsafe fn tab_menu(&self) {
         self.strip.menu(self);
     }
+    pub unsafe fn bookmarks(&self, can_save: bool) {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, BOOKMARKS, w!("Открыть закладку…"));
+        AppendMenuW(
+            menu,
+            if can_save { MF_STRING } else { MF_GRAYED },
+            SAVE_BOOKMARK,
+            w!("Добавить текущий сайт    Ctrl+D"),
+        );
+        AppendMenuW(menu, MF_STRING, REMOVE_BOOKMARK, w!("Удалить закладку…"));
+        let id = popup(self.frame, self.star, menu);
+        if id != 0 {
+            PostMessageW(self.frame, ACTION, id, 0);
+        }
+    }
+
     pub unsafe fn customize(&self) {
         let menu = CreatePopupMenu();
-        for (id, label) in [
-            (WALLPAPER, w!("Выбрать фоновое изображение…")),
-            (CLEAR_WALLPAPER, w!("Вернуть фон темы")),
-            (LIGHT, w!("Светлая тема")),
-            (DARK, w!("Тёмная тема")),
-            (PIRATE, w!("Пиратский трактир")),
-        ] {
-            AppendMenuW(menu, MF_STRING, id, label);
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            WALLPAPER,
+            w!("Выбрать фоновое изображение…"),
+        );
+        AppendMenuW(menu, MF_STRING, CLEAR_WALLPAPER, w!("Вернуть фон темы"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        for (theme, id, label) in THEMES {
+            AppendMenuW(
+                menu,
+                if THEME.get() == theme {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                id,
+                wide(label).as_ptr(),
+            );
         }
         let id = popup(self.frame, self.customize, menu);
         if id != 0 {
@@ -986,112 +1018,53 @@ impl Controls {
         }
     }
 
-    pub unsafe fn menu(&self, points: i32) {
+    pub unsafe fn menu(&self, points: i32, can_add: bool) {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, options::OPTIONS, w!("Настройки…"));
-        {
-            for (name, commands) in [
-                (
-                    "Закладки",
-                    &[
-                        (BOOKMARKS, "Открыть закладку…"),
-                        (SAVE_BOOKMARK, "Добавить текущий сайт    Ctrl+D"),
-                        (REMOVE_BOOKMARK, "Удалить закладку…"),
-                    ][..],
-                ),
-                (
-                    "Экспресс-панель",
-                    &[
-                        (SAVE_TILE, "Добавить текущий сайт"),
-                        (WALLPAPER, "Выбрать фоновое изображение…"),
-                        (CLEAR_WALLPAPER, "Вернуть фон темы"),
-                    ][..],
-                ),
-            ] {
-                let submenu = CreatePopupMenu();
-                for &(id, label) in commands {
-                    AppendMenuW(submenu, MF_STRING, id, wide(label).as_ptr());
-                }
-                AppendMenuW(menu, MF_POPUP, submenu as usize, wide(name).as_ptr());
-            }
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                REOPEN,
-                w!("Вернуть закрытую вкладку    Ctrl+Shift+T"),
-            );
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                DISCARD_BACKGROUND,
-                w!("Выгрузить фоновые вкладки…"),
-            );
-            let checked =
-                preference_file().is_some_and(|p| p.with_file_name("restore-web").is_file());
-            AppendMenuW(
-                menu,
-                if checked { MF_CHECKED } else { MF_STRING },
-                RESTORE_SESSION,
-                w!("Восстанавливать вкладки при запуске"),
-            );
-        }
+        AppendMenuW(
+            menu,
+            if can_add { MF_STRING } else { MF_GRAYED },
+            SAVE_TILE,
+            w!("Добавить на экспресс-панель"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            REOPEN,
+            w!("Вернуть закрытую вкладку    Ctrl+Shift+T"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            DISCARD_BACKGROUND,
+            w!("Выгрузить фоновые вкладки…"),
+        );
+        let restore = preference_file().is_some_and(|p| p.with_file_name("restore-web").is_file());
+        AppendMenuW(
+            menu,
+            if restore { MF_CHECKED } else { MF_STRING },
+            RESTORE_SESSION,
+            w!("Восстанавливать вкладки при запуске"),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         for (id, label, flags) in [
-            (
-                PIRATE,
-                "Пиратский трактир",
-                if THEME.get() == Theme::Pirate {
-                    MF_CHECKED
-                } else {
-                    0
-                },
-            ),
-            (
-                LIGHT,
-                "Светлая тема",
-                if THEME.get() == Theme::Light {
-                    MF_CHECKED
-                } else {
-                    0
-                },
-            ),
-            (RESET, "Стандартный масштаб    Ctrl+0", 0),
-            (
-                DARK,
-                "Тёмная тема",
-                if THEME.get() == Theme::Dark {
-                    MF_CHECKED
-                } else {
-                    0
-                },
-            ),
+            (RESET, w!("Стандартный масштаб    Ctrl+0"), 0),
             (
                 LARGER,
-                "Крупнее     Ctrl +",
+                w!("Крупнее     Ctrl +"),
                 if points >= 24 { MF_GRAYED } else { 0 },
             ),
             (
                 SMALLER,
-                "Мельче       Ctrl −",
+                w!("Мельче       Ctrl −"),
                 if points <= 9 { MF_GRAYED } else { 0 },
             ),
         ] {
-            AppendMenuW(menu, MF_STRING | flags, id, wide(label).as_ptr());
+            AppendMenuW(menu, MF_STRING | flags, id, label);
         }
-        let mut r = RECT::default();
-        GetWindowRect(self.buttons[MENU - 1], &mut r);
-        let id = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN,
-            r.right,
-            r.bottom,
-            0,
-            self.frame,
-            null(),
-        );
-        DestroyMenu(menu);
+        let id = popup(self.frame, self.buttons[MENU - 1], menu);
         if id != 0 {
-            PostMessageW(self.frame, ACTION, id as usize, 0);
+            PostMessageW(self.frame, ACTION, id, 0);
         }
     }
 }

@@ -702,6 +702,12 @@ impl Browser {
         }
     }
 
+    fn current_site(&self) -> Option<url::Url> {
+        url::Url::parse(&self.tabs[self.active].url)
+            .ok()
+            .and_then(|url| gg_browser::web_url(url).ok())
+    }
+
     unsafe fn saved_links(&mut self, action: usize) -> std::io::Result<()> {
         let folder = if action == SAVE_TILE {
             "Dial"
@@ -710,10 +716,7 @@ impl Browser {
         };
         if matches!(action, SAVE_TILE | SAVE_BOOKMARK) {
             let t = &self.tabs[self.active];
-            let Some(url) = url::Url::parse(&t.url)
-                .ok()
-                .and_then(|u| gg_browser::web_url(u).ok())
-            else {
+            let Some(url) = self.current_site() else {
                 self.feedback("Сначала откройте сайт");
                 return Ok(());
             };
@@ -830,22 +833,31 @@ impl Browser {
             FOCUS_ADDRESS => self.ui.address_focus(),
             OVERFLOW => self.ui.tab_menu(),
             CUSTOMIZE => self.ui.customize(),
-            STAR => {
-                if let Err(e) = self.saved_links(SAVE_BOOKMARK) {
+            STAR => self.ui.bookmarks(self.current_site().is_some()),
+            MENU => self.ui.menu(self.points, self.current_site().is_some()),
+            DARK | PIRATE | LIGHT => {
+                let theme = match action {
+                    DARK => Theme::Dark,
+                    LIGHT => Theme::Light,
+                    _ => Theme::Pirate,
+                };
+                let previous = THEME.replace(theme);
+                if let Err(e) = save_preferences(self.points) {
+                    THEME.set(previous);
                     self.feedback(&e.to_string());
-                    self.layout();
                 }
+                if let Some(page) = &self.ui.settings_page {
+                    page.sync_theme();
+                }
+                self.ui.apply_theme();
+                self.layout();
             }
-            MENU => self.ui.menu(self.points),
-            RESET | LARGER | SMALLER | DARK | PIRATE | LIGHT => {
-                match action {
-                    DARK => THEME.set(Theme::Dark),
-                    LIGHT => THEME.set(Theme::Light),
-                    PIRATE => THEME.set(Theme::Pirate),
-                    RESET => self.points = 13,
-                    LARGER => self.points = (self.points + 1).min(24),
-                    _ => self.points = (self.points - 1).max(9),
-                }
+            RESET | LARGER | SMALLER => {
+                self.points = match action {
+                    RESET => 13,
+                    LARGER => (self.points + 1).min(24),
+                    _ => (self.points - 1).max(9),
+                };
                 if let Err(e) = save_preferences(self.points) {
                     self.feedback(&e.to_string());
                 }

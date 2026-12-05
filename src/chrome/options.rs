@@ -12,6 +12,10 @@ const SUSPEND: i32 = 105;
 pub const URL: &str = "gg://settings";
 const TITLE: i32 = 106;
 const CUSTOM: windows_sys::core::PCWSTR = w!("GG.Checked");
+const THEME_LABEL: i32 = 114;
+const THEME_CHOICE: i32 = 115;
+const BG_CHOOSE: i32 = 116;
+const BG_RESET: i32 = 117;
 const HINT: i32 = 122;
 const SCROLL: i32 = 123;
 thread_local! {static WINDOW:Cell<HWND>=const{Cell::new(null_mut())};}
@@ -178,6 +182,25 @@ impl Page {
                 "Приостанавливать фоновые вкладки без звука",
                 WS_TABSTOP | (BS_NOTIFY | BS_OWNERDRAW) as u32,
             ),
+            (THEME_LABEL, w!("STATIC"), "Тема браузера", 0),
+            (
+                THEME_CHOICE,
+                w!("COMBOBOX"),
+                "",
+                WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            ),
+            (
+                BG_CHOOSE,
+                w!("BUTTON"),
+                "Выбрать фоновое изображение…",
+                WS_TABSTOP | (BS_NOTIFY | BS_OWNERDRAW) as u32,
+            ),
+            (
+                BG_RESET,
+                w!("BUTTON"),
+                "Вернуть фон темы",
+                WS_TABSTOP | (BS_NOTIFY | BS_OWNERDRAW) as u32,
+            ),
             (HINT, w!("STATIC"), "", 0),
             (SCROLL, w!("SCROLLBAR"), "", SBS_VERT as u32),
             (
@@ -214,6 +237,7 @@ impl Page {
                 &["Экспресс-панель", "Пустая страница", "Свой сайт"][..],
             ),
             (ENGINE, &Search::ALL.map(Search::name)),
+            (THEME_CHOICE, &THEMES.map(|(_, _, label)| label)),
         ] {
             for name in names {
                 SendMessageW(
@@ -240,6 +264,10 @@ impl Page {
         populate(self.hwnd);
         layout_page(self.hwnd);
     }
+    pub unsafe fn sync_theme(&self) {
+        select_current_theme(self.hwnd);
+    }
+
     pub unsafe fn show(&self, visible: bool) {
         ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
     }
@@ -253,8 +281,17 @@ impl Page {
     }
 }
 
+unsafe fn select_current_theme(hwnd: HWND) {
+    let selection = THEMES
+        .iter()
+        .position(|(theme, _, _)| *theme == THEME.get())
+        .unwrap_or(0);
+    SendMessageW(GetDlgItem(hwnd, THEME_CHOICE), CB_SETCURSEL, selection, 0);
+}
+
 unsafe fn populate(hwnd: HWND) {
     let cfg = load();
+    select_current_theme(hwnd);
     let home = match cfg.home {
         Home::Dial => 0,
         Home::Blank => 1,
@@ -319,7 +356,7 @@ unsafe fn layout_page(hwnd: HWND) {
     let bar = GetDlgItem(hwnd, SCROLL);
     m.scroll.fMask = SIF_RANGE | SIF_PAGE;
     m.scroll.nMin = 0;
-    m.scroll.nMax = m.s(470);
+    m.scroll.nMax = m.s(630);
     m.scroll.nPage = m.height.max(1) as u32;
     SetScrollInfo(bar, SB_CTL, &m.scroll, 0);
     let mut client = RECT::default();
@@ -352,9 +389,13 @@ unsafe fn layout_page(hwnd: HWND) {
         (SITE, s(20), 221, inside, 27),
         (ADS, s(20), 318, inside, 30),
         (SUSPEND, s(20), 350, inside, 30),
-        (HINT, 0, 407, (m.width - s(232)).max(1), 40),
-        (IDCANCEL, m.width - s(216), 408, s(100), 36),
-        (IDOK, m.width - s(108), 408, s(108), 36),
+        (THEME_LABEL, s(20), 452, inside, 22),
+        (THEME_CHOICE, s(20), 480, col, 150),
+        (BG_CHOOSE, s(20), 520, inside - s(158), 32),
+        (BG_RESET, m.width - s(166), 520, s(146), 32),
+        (HINT, 0, 575, (m.width - s(232)).max(1), 40),
+        (IDCANCEL, m.width - s(216), 576, s(100), 36),
+        (IDOK, m.width - s(108), 576, s(108), 36),
     ] {
         place(GetDlgItem(hwnd, id), m.left + x, m.y(y), w, s(h), 0);
     }
@@ -396,6 +437,7 @@ unsafe fn paint_page(hwnd: HWND) {
     for (y, height, heading) in [
         (83, 185, w!("Запуск и поиск")),
         (283, 112, w!("Конфиденциальность и память")),
+        (410, 154, w!("Оформление")),
     ] {
         rounded(dc, m.rect(y, height), m.s(20), p.field, Some(p.line));
         let mut label = m.rect(y + 13, 22);
@@ -423,7 +465,12 @@ unsafe fn paint_control(item: &DRAWITEMSTRUCT) {
     let pressed = item.itemState & ODS_SELECTED != 0;
     let s = |n| n * GetDpiForWindow(item.hwndItem).max(96) as i32 / 96;
     let mut label = r;
-    FillRect(dc, &r, brush(dc, if check { p.field } else { p.paper }));
+    let inside_card = check || matches!(id, BG_CHOOSE | BG_RESET);
+    FillRect(
+        dc,
+        &r,
+        brush(dc, if inside_card { p.field } else { p.paper }),
+    );
     if check {
         let on = !GetPropW(item.hwndItem, CUSTOM).is_null();
         let top = (r.bottom - s(18)) / 2;
@@ -539,6 +586,20 @@ unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
                 ADS | SUSPEND if wp >> 16 == BN_CLICKED as usize => {
                     let checkbox = GetDlgItem(hwnd, id);
                     set_check(checkbox, GetPropW(checkbox, CUSTOM).is_null());
+                }
+                THEME_CHOICE if wp >> 16 == CBN_SELCHANGE as usize => {
+                    let index = SendMessageW(GetDlgItem(hwnd, THEME_CHOICE), CB_GETCURSEL, 0, 0);
+                    if let Some((_, action, _)) = THEMES.get(index as usize) {
+                        PostMessageW(GetParent(hwnd), ACTION, *action, 0);
+                    }
+                }
+                BG_CHOOSE | BG_RESET if wp >> 16 == BN_CLICKED as usize => {
+                    let action = if id == BG_CHOOSE {
+                        WALLPAPER
+                    } else {
+                        CLEAR_WALLPAPER
+                    };
+                    PostMessageW(GetParent(hwnd), ACTION, action, 0);
                 }
                 HOME_CHOICE if wp >> 16 == CBN_SELCHANGE as usize => {
                     let custom =

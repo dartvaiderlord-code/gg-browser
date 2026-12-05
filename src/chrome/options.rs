@@ -130,7 +130,7 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         left: 0,
         top: 0,
         right: scale(576),
-        bottom: scale(500),
+        bottom: scale(532),
     };
     let style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
     AdjustWindowRectEx(&mut rect, style, 0, WS_EX_CONTROLPARENT);
@@ -253,7 +253,7 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         ADS,
         22,
-        344,
+        376,
         530,
         29,
     );
@@ -264,19 +264,19 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         SUSPEND,
         22,
-        375,
+        407,
         530,
         29,
     );
     SendMessageW(suspend, BM_SETCHECK, cfg.suspend_tabs as usize, 0);
-    child(w!("STATIC"), "", 0, HINT, 22, 410, 532, 26);
+    child(w!("STATIC"), "", 0, HINT, 22, 442, 532, 26);
     child(
         w!("BUTTON"),
         "Отмена",
         WS_TABSTOP,
         IDCANCEL,
         319,
-        448,
+        480,
         107,
         33,
     );
@@ -286,7 +286,7 @@ pub unsafe fn show(ui: &Controls) -> Result<(), String> {
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         IDOK,
         437,
-        448,
+        480,
         117,
         33,
     );

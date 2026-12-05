@@ -63,7 +63,6 @@ impl Strip {
             .enumerate()
         {
             if buttons.len() == slot {
-                // Create × first so it remains above the full-width tab in sibling z-order.
                 let id = FIRST + slot * 2;
                 let close = button(ui.frame, "Закрыть вкладку", id + 1);
                 let tab = button(ui.frame, "", id);
@@ -72,7 +71,6 @@ impl Strip {
                     DestroyWindow(close);
                     break;
                 }
-                SetWindowPos(close, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 SendMessageW(tab, WM_SETFONT, ui.font as usize, 0);
                 buttons.push((tab, close));
             }
@@ -96,26 +94,37 @@ impl Strip {
                 title(close, &format!("Закрыть вкладку «{text}»"));
             }
             let x = s(8) + slot as i32 * pitch;
-            MoveWindow(tab, x, s(6), pitch - s(4), s(34), 1);
-            MoveWindow(close, x + pitch - s(31), s(11), s(23), s(24), 1);
-            ShowWindow(tab, SW_SHOW);
-            ShowWindow(close, SW_SHOW);
+            let body_width = pitch - s(31);
+            place(tab, x, s(6), body_width, s(34), SWP_SHOWWINDOW);
+            place(close, x + body_width, s(6), s(27), s(34), SWP_SHOWWINDOW);
         }
         for &(tab, close) in buttons.iter().skip(visible) {
-            ShowWindow(tab, SW_HIDE);
-            ShowWindow(close, SW_HIDE);
+            for hwnd in [tab, close] {
+                RemovePropW(hwnd, HOT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOREDRAW
+                        | SWP_HIDEWINDOW,
+                );
+            }
         }
         let x = s(8) + visible as i32 * pitch;
-        MoveWindow(ui.plus, x, s(7), s(32), s(32), 1);
-        MoveWindow(ui.overflow, width - s(39), s(7), s(32), s(32), 1);
-        ShowWindow(
-            ui.overflow,
-            if names.len() > visible {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
+        place(ui.plus, x, s(7), s(32), s(32), 0);
+        let visibility = if names.len() > visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+        place(ui.overflow, width - s(39), s(7), s(32), s(32), visibility);
     }
 
     pub(super) unsafe fn menu(&self, ui: &Controls) {
@@ -161,8 +170,11 @@ pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
         GetParent(hwnd),
         item.CtlID as i32 + if close { -1 } else { 1 },
     );
-    let hot = hovered(hwnd);
-    let group_hot = hot || hovered(sibling);
+    let mut point = POINT::default();
+    GetCursorPos(&mut point);
+    let under_cursor = WindowFromPoint(point);
+    let hot = under_cursor == hwnd;
+    let group_hot = hot || under_cursor == sibling;
     let base = if selected {
         p.paper
     } else if group_hot {
@@ -174,10 +186,31 @@ pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
     let scale = GetDpiForWindow(hwnd).max(96) as i32;
     let s = |n| n * scale / 96;
     let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
-    FillRect(dc, &r, brush(dc, if close { base } else { p.rail }));
+    FillRect(dc, &r, brush(dc, p.rail));
+    if selected || group_hot {
+        // Both non-overlapping child windows use the same outline in their local
+        // coordinates. The DC clips each half so there is no rectangular seam.
+        let mut shared = r;
+        let mut neighbor = RECT::default();
+        GetClientRect(sibling, &mut neighbor);
+        if close {
+            shared.left -= neighbor.right;
+        } else {
+            shared.right += neighbor.right;
+        }
+        rounded(dc, shared, s(13), base, None);
+    }
     if close {
         let pressed = GetCapture() == hwnd || item.itemState & ODS_SELECTED != 0;
-        InflateRect(&mut r, -s(2), -s(2));
+        let size = s(22);
+        let left = (r.right - size) / 2 - s(1);
+        let top = (r.bottom - size) / 2;
+        r = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
         if hot || pressed || focused {
             rounded(
                 dc,
@@ -198,14 +231,11 @@ pub(super) unsafe fn paint(item: &DRAWITEMSTRUCT) {
             if hot || pressed { p.ink } else { p.muted },
         );
     } else {
-        if selected || group_hot {
-            rounded(dc, r, s(13), base, None);
-        }
         SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as _);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, if selected { p.ink } else { p.muted });
         r.left += s(12);
-        r.right -= s(29);
+        r.right -= s(3);
         DrawTextW(
             dc,
             wide(&value(item.hwndItem)).as_ptr(),

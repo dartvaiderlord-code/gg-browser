@@ -85,7 +85,8 @@ pub struct Settings {
     pub search: Search,
     pub block_ads: bool,
     pub suspend_tabs: bool,
-    pub shortcuts: [Shortcut; 4],
+    #[serde(deserialize_with = "read_shortcuts")]
+    pub shortcuts: [Shortcut; 5],
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -95,19 +96,43 @@ impl Default for Settings {
             search: Search::Google,
             block_ads: true,
             suspend_tabs: true,
-            shortcuts: [
-                ("Википедия", "https://ru.wikipedia.org/"),
-                ("YouTube", "https://www.youtube.com/"),
+            shortcuts: shortcuts([
                 ("Яндекс", "https://ya.ru/"),
-                ("GitHub", "https://github.com/"),
-            ]
-            .map(|(name, url)| Shortcut {
-                name: name.into(),
-                url: url.into(),
-            }),
+                ("Google", "https://www.google.com/"),
+                ("YouTube", "https://www.youtube.com/"),
+                ("Steam", "https://store.steampowered.com/"),
+                ("Google Диск", "https://drive.google.com/"),
+            ]),
         }
     }
 }
+fn shortcuts<const N: usize>(links: [(&str, &str); N]) -> [Shortcut; N] {
+    links.map(|(name, url)| Shortcut {
+        name: name.into(),
+        url: url.into(),
+    })
+}
+
+fn read_shortcuts<'de, D: serde::Deserializer<'de>>(input: D) -> Result<[Shortcut; 5], D::Error> {
+    let mut links = Vec::<Shortcut>::deserialize(input)?;
+    if links
+        == shortcuts([
+            ("Википедия", "https://ru.wikipedia.org/"),
+            ("YouTube", "https://www.youtube.com/"),
+            ("Яндекс", "https://ya.ru/"),
+            ("GitHub", "https://github.com/"),
+        ])
+    {
+        return Ok(Settings::default().shortcuts);
+    }
+    if links.len() == 4 {
+        links.push(Shortcut::default());
+    }
+    links.try_into().map_err(|links: Vec<_>| {
+        serde::de::Error::invalid_length(links.len(), &"four or five shortcuts")
+    })
+}
+
 impl Settings {
     pub fn start_url(&self) -> Option<&str> {
         (self.home == Home::Site).then_some(self.site.as_str())

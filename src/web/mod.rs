@@ -777,6 +777,105 @@ impl Browser {
         }
         Ok(())
     }
+    unsafe fn handle_message(&mut self, msg: &MSG) -> bool {
+        match msg.message {
+            options::OPTIONS_CHANGED => {
+                let previous = self.ui.settings.suspend_tabs;
+                self.ui.reload_settings();
+                if self.ui.settings.suspend_tabs != previous {
+                    self.update_memory_policy();
+                }
+                if self.tabs[self.active].view.is_none() {
+                    self.tabs[self.active].draft = Some(value(self.ui.edit));
+                    self.display();
+                }
+            }
+            UPDATE => loop {
+                let event = self.queue.events.borrow_mut().pop_front();
+                if let Some(e) = event {
+                    self.event(e);
+                } else {
+                    break;
+                }
+            },
+            ACTION => {
+                if let Err(e) = self.action(msg.wParam) {
+                    self.feedback(&e.to_string());
+                }
+            }
+            SWITCH => self.select(msg.wParam),
+            CLOSE_INDEX => self.close(msg.wParam),
+            MOVE_TAB => self.reorder(msg.wParam, msg.lParam as usize),
+            options::ADD_SITE => {
+                if let Some(site) = options::take_site() {
+                    match library::save("Dial", &site).and_then(|_| self.refresh_tiles()) {
+                        Ok(()) => self.layout(),
+                        Err(error) => message(&error.to_string()),
+                    }
+                }
+            }
+            LAYOUT => self.layout(),
+            WM_TIMER if msg.hwnd == self.ui.frame && msg.wParam == memory::MEMORY_TIMER => {
+                self.memory_tick()
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let action = shortcut(msg.wParam as u16).or_else(|| {
+                    if msg.wParam != VK_RETURN as usize {
+                        return None;
+                    }
+                    let focus = GetFocus();
+                    if focus == self.ui.edit {
+                        Some(GO)
+                    } else if focus == self.ui.search {
+                        Some(HOME_SEARCH)
+                    } else {
+                        None
+                    }
+                });
+                let Some(action) = action else { return false };
+                if let Err(e) = self.action(action) {
+                    self.feedback(&e.to_string());
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+// Win32 dispatches frame messages itself during the modal resize loop.
+unsafe extern "system" fn resize_frame(
+    hwnd: HWND,
+    message: u32,
+    wp: usize,
+    lp: isize,
+    id: usize,
+    data: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(resize_frame), id);
+    }
+    let result = DefSubclassProc(hwnd, message, wp, lp);
+    if matches!(message, WM_SIZE | WM_MOVE | WM_EXITSIZEMOVE) && IsIconic(hwnd) == 0 {
+        let browser = &*(data as *const RefCell<Browser>);
+        if let Ok(browser) = browser.try_borrow_mut() {
+            if message == WM_MOVE {
+                if let Some(view) = browser
+                    .tabs
+                    .get(browser.active)
+                    .and_then(|t| t.view.as_ref())
+                {
+                    let _ = view.controller.NotifyParentWindowPositionChanged();
+                }
+            } else {
+                browser.layout();
+            }
+        } else {
+            PostMessageW(hwnd, LAYOUT, 0, 0);
+        }
+    }
+    result
 }
 
 pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
@@ -805,87 +904,46 @@ pub unsafe fn run(input: Option<String>) -> std::result::Result<(), String> {
     if !restored {
         b.tab(false);
     }
-    ShowWindow(b.ui.frame, SW_SHOW);
-    b.ui.address_focus();
-    if !restored && let Some(url) = input.or_else(|| b.ui.settings.start_url().map(str::to_owned)) {
-        b.navigate(0, url);
+    let frame = b.ui.frame;
+    // Keep the cell at this address until the frame subclass has been removed.
+    let browser = RefCell::new(b);
+    if windows_sys::Win32::UI::Shell::SetWindowSubclass(
+        frame,
+        Some(resize_frame),
+        2,
+        &browser as *const RefCell<Browser> as usize,
+    ) == 0
+    {
+        let error = std::io::Error::last_os_error();
+        DestroyWindow(frame);
+        return Err(error.to_string());
+    }
+    ShowWindow(frame, SW_SHOW);
+    {
+        let mut b = browser.borrow_mut();
+        b.ui.address_focus();
+        if !restored
+            && let Some(url) = input.or_else(|| b.ui.settings.start_url().map(str::to_owned))
+        {
+            b.navigate(0, url);
+        }
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         if options::dialog_message(&msg) {
             continue;
         }
-        match msg.message {
-            options::OPTIONS_CHANGED => {
-                let previous = b.ui.settings.suspend_tabs;
-                b.ui.reload_settings();
-                if b.ui.settings.suspend_tabs != previous {
-                    b.update_memory_policy();
-                }
-                if b.tabs[b.active].view.is_none() {
-                    b.tabs[b.active].draft = Some(value(b.ui.edit));
-                    b.display();
-                }
-            }
-            UPDATE => loop {
-                let event = b.queue.events.borrow_mut().pop_front();
-                if let Some(e) = event {
-                    b.event(e);
-                } else {
-                    break;
-                }
-            },
-            ACTION => {
-                if let Err(e) = b.action(msg.wParam) {
-                    b.feedback(&e.to_string());
-                }
-            }
-            SWITCH => b.select(msg.wParam),
-            CLOSE_INDEX => b.close(msg.wParam),
-            MOVE_TAB => b.reorder(msg.wParam, msg.lParam as usize),
-            options::ADD_SITE => {
-                if let Some(site) = options::take_site() {
-                    match library::save("Dial", &site).and_then(|_| b.refresh_tiles()) {
-                        Ok(()) => b.layout(),
-                        Err(error) => message(&error.to_string()),
-                    }
-                }
-            }
-            LAYOUT => b.layout(),
-            WM_TIMER if msg.hwnd == b.ui.frame && msg.wParam == memory::MEMORY_TIMER => {
-                b.memory_tick()
-            }
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let action = shortcut(msg.wParam as u16).or_else(|| {
-                    (msg.wParam == VK_RETURN as usize)
-                        .then(|| GetFocus())
-                        .and_then(|h| {
-                            if h == b.ui.edit {
-                                Some(GO)
-                            } else if h == b.ui.search {
-                                Some(HOME_SEARCH)
-                            } else {
-                                None
-                            }
-                        })
-                });
-                if let Some(action) = action {
-                    if let Err(e) = b.action(action) {
-                        b.feedback(&e.to_string());
-                    }
-                    continue;
-                }
-                if IsDialogMessageW(b.ui.frame, &msg) == 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            _ => {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        if browser.borrow_mut().handle_message(&msg) {
+            continue;
         }
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && IsDialogMessageW(frame, &msg) != 0 {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
+    windows_sys::Win32::UI::Shell::RemoveWindowSubclass(frame, Some(resize_frame), 2);
+    let mut b = browser.into_inner();
     if library::restore_enabled()
         && let Err(e) = b.save_session()
     {

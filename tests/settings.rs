@@ -82,3 +82,29 @@ fn home_and_shortcuts_survive_save_restart_and_invalid_input() {
     assert!(Settings::read(&path) == Settings::default());
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn updates_legacy_seed_links_and_keeps_custom_links() {
+    let mut profile = serde_json::json!({
+        "block_ads": false,
+        "shortcuts": [
+            {"name": "Википедия", "url": "https://ru.wikipedia.org/"},
+            {"name": "YouTube", "url": "https://www.youtube.com/"},
+            {"name": "Яндекс", "url": "https://ya.ru/"},
+            {"name": "GitHub", "url": "https://github.com/"},
+        ],
+    });
+    let seeded: Settings = serde_json::from_value(profile.clone()).unwrap();
+    assert_eq!(
+        seeded.shortcuts.map(|s| s.name),
+        ["Яндекс", "Google", "YouTube", "Steam", "Google Диск"]
+    );
+    assert!(!seeded.block_ads);
+    profile["shortcuts"][0] = serde_json::json!({"name": "My site", "url": "https://example.org/"});
+    profile["shortcuts"][3] = serde_json::json!({"name": "", "url": ""});
+    let custom: Settings = serde_json::from_value(profile).unwrap();
+    assert_eq!(custom.shortcuts[0].name, "My site");
+    assert_eq!(custom.shortcuts[1].name, "YouTube");
+    assert!(custom.shortcuts[3].url.is_empty());
+    assert!(custom.shortcuts[4].url.is_empty());
+}

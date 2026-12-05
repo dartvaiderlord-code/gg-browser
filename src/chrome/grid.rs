@@ -54,17 +54,18 @@ impl Controls {
         info.fMask = SIF_POS;
         GetScrollInfo(self.scroll, SB_CTL, &mut info);
         let needs_scroll = rows > visible_rows;
-        ShowWindow(self.scroll, if needs_scroll { SW_SHOW } else { SW_HIDE });
-        if needs_scroll {
-            MoveWindow(
-                self.scroll,
-                left + width + s(4),
-                top,
-                s(16),
-                height.max(1),
-                1,
-            );
-        }
+        place(
+            self.scroll,
+            left + width + s(4),
+            top,
+            s(16),
+            height.max(1),
+            if needs_scroll {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW
+            },
+        );
         let start = if needs_scroll {
             info.nPos.max(0) as usize * columns
         } else {
@@ -95,19 +96,23 @@ impl Controls {
                 RemovePropW(b, w!("GG.DialAdd"));
             }
             let x = left + (slot % columns) as i32 * (tile_width + gap);
-            MoveWindow(
+            let mut old = RECT::default();
+            GetClientRect(b, &mut old);
+            place(
                 b,
                 x,
                 top + (slot / columns) as i32 * pitch,
                 tile_width,
                 card_height,
-                1,
+                SWP_SHOWWINDOW,
             );
-            let region = CreateRoundRectRgn(0, 0, tile_width + 1, card_height + 1, s(22), s(22));
-            if SetWindowRgn(b, region, 1) == 0 {
-                DeleteObject(region);
+            if old.right != tile_width || old.bottom != card_height {
+                let region =
+                    CreateRoundRectRgn(0, 0, tile_width + 1, card_height + 1, s(22), s(22));
+                if SetWindowRgn(b, region, 0) == 0 {
+                    DeleteObject(region);
+                }
             }
-            ShowWindow(b, SW_SHOW);
         }
         for &b in buttons.iter().skip(visible) {
             ShowWindow(b, SW_HIDE);

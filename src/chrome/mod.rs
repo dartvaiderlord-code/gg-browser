@@ -468,10 +468,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_SIZE | WM_MOVE => {
-            PostMessageW(hwnd, LAYOUT, 0, 0);
-            0
-        }
         WM_GETMINMAXINFO => {
             let scale = GetDpiForWindow(hwnd).max(96) as i32;
             (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
@@ -518,6 +514,29 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+// Move the native controls without an immediate paint. The layout invalidates
+// their new rectangles and any area uncovered at their old positions together.
+unsafe fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, visibility: u32) {
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        x,
+        y,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | visibility,
+    );
+}
+
+unsafe fn repaint(frame: HWND, area: *const RECT) {
+    RedrawWindow(
+        frame,
+        area,
+        null_mut(),
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+    );
 }
 
 unsafe fn child(
@@ -847,6 +866,8 @@ impl Controls {
         GetClientRect(self.frame, &mut r);
         if r.right > 0 {
             self.strip.layout(self, r.right);
+            r.bottom = self.scale(44);
+            repaint(self.frame, &r);
         }
     }
     pub unsafe fn layout(&self) {
@@ -859,14 +880,14 @@ impl Controls {
         }
 
         self.strip.layout(self, w);
-        let place = |wnd, x, y, width, height| MoveWindow(wnd, x, y, width, height, 1);
+        let move_control = |wnd, x, y, width, height| place(wnd, x, y, width, height, 0);
         for (i, x) in [110, 8, 42, 76].into_iter().enumerate() {
-            place(self.buttons[i], s(x), s(51), s(32), s(32));
+            move_control(self.buttons[i], s(x), s(51), s(32), s(32));
         }
-        place(self.edit, s(158), s(56), (w - s(276)).max(s(24)), s(24));
-        place(self.buttons[GO - 1], w - s(116), s(53), s(29), s(29));
-        place(self.star, w - s(84), s(53), s(29), s(29));
-        place(self.buttons[MENU - 1], w - s(40), s(51), s(32), s(32));
+        move_control(self.edit, s(158), s(56), (w - s(276)).max(s(24)), s(24));
+        move_control(self.buttons[GO - 1], w - s(116), s(53), s(29), s(29));
+        move_control(self.star, w - s(84), s(53), s(29), s(29));
+        move_control(self.buttons[MENU - 1], w - s(40), s(51), s(32), s(32));
 
         if GetWindowLongW(self.search, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
             let search_width = (w - s(70)).min(s(618));
@@ -879,14 +900,14 @@ impl Controls {
                 } else {
                     (body / 3).clamp(s(87), s(182))
                 };
-            place(
+            move_control(
                 self.search,
                 left + s(44),
                 y + s(12),
                 search_width - s(99),
                 s(24),
             );
-            place(
+            move_control(
                 self.search_go,
                 left + search_width - s(45),
                 y + s(7),
@@ -901,22 +922,22 @@ impl Controls {
                 grid_width,
                 (h - grid_y - s(33)).max(1),
             );
-            place(self.customize, w - s(128), h - s(31), s(113), s(25));
+            move_control(self.customize, w - s(128), h - s(31), s(113), s(25));
         }
         let footer = if GetWindowLongW(self.status, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
             s(25)
         } else {
             0
         };
-        place(self.page, 0, s(TOP), w, (h - s(TOP) - footer).max(1));
-        place(
+        move_control(self.page, 0, s(TOP), w, (h - s(TOP) - footer).max(1));
+        move_control(
             self.status,
             s(15),
             h - s(23),
             (w - s(151)).max(s(30)),
             s(21),
         );
-        InvalidateRect(self.frame, null(), 0);
+        repaint(self.frame, null());
     }
 
     pub fn tab_label(&self, i: usize, label: &str, insert: bool) {

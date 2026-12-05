@@ -318,7 +318,7 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
         wait_for(|| (IsWindowVisible(GetDlgItem(frame, 258)) != 0).then_some(()));
         assert!(!GetPropW(GetDlgItem(frame, 256), w!("GG.TabSelected")).is_null());
         assert_eq!(text(edit), "draft address");
-        let add = (DIAL_BASE + 4) as i32;
+        let add = (DIAL_BASE + 5) as i32;
         wait_for(|| (text(GetDlgItem(frame, add)) == "Добавить сайт").then_some(()));
         SendMessageW(GetDlgItem(frame, add), BM_CLICK, 0, 0);
         let dialog = wait_for(|| find_window(w!("GGAddSite"), Some(app.0.id()), "Добавить сайт"));
@@ -338,7 +338,17 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
         wait_for(|| (text(GetDlgItem(frame, add)) == "Example").then_some(()));
         assert!(!profile.join("WebView2").exists());
 
-        SetWindowPos(frame, null_mut(), 0, 0, 550, 360, SWP_NOMOVE | SWP_NOZORDER);
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(frame).max(96) as i32;
+        let scale = |pixels| pixels * dpi / 96;
+        SetWindowPos(
+            frame,
+            null_mut(),
+            0,
+            0,
+            scale(1160),
+            scale(520),
+            SWP_NOMOVE | SWP_NOZORDER,
+        );
         for _ in 0..8 {
             PostMessageW(
                 frame,
@@ -347,7 +357,35 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
                 0,
             );
         }
-        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 19)) != 0).then_some(()));
+        let overflow = GetDlgItem(frame, 19);
+        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 274)) != 0).then_some(()));
+        for width in [550, 1160, 550, 1160] {
+            SetWindowPos(
+                frame,
+                null_mut(),
+                0,
+                0,
+                scale(width),
+                scale(520),
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
+            wait_for(|| ((IsWindowVisible(overflow) != 0) == (width == 550)).then_some(()));
+            let mut selected = 0;
+            for slot in 0..10 {
+                let body = GetDlgItem(frame, 256 + slot * 2);
+                if IsWindowVisible(body) == 0 {
+                    break;
+                }
+                let close = GetDlgItem(frame, 257 + slot * 2);
+                let mut left = windows_sys::Win32::Foundation::RECT::default();
+                let mut right = left;
+                assert_ne!(GetWindowRect(body, &mut left), 0);
+                assert_ne!(GetWindowRect(close, &mut right), 0);
+                assert_eq!(left.right, right.left);
+                selected += (!GetPropW(body, w!("GG.TabSelected")).is_null()) as usize;
+            }
+            assert_eq!(selected, 1);
+        }
         PostMessageW(frame, WM_CLOSE, 0, 0);
     }
     wait_for(|| app.0.try_wait().unwrap());
@@ -397,10 +435,14 @@ fn restores_background_sites_without_creating_webview() {
         wait_for(|| (text(GetDlgItem(frame, 256)) == "Saved site").then_some(()));
         wait_for(|| (IsWindowVisible(GetDlgItem(frame, 258)) != 0).then_some(()));
         for (slot, expected) in [
-            (0, "Википедия"),
-            (4, "Site 0"),
-            (8, "Site 4"),
-            (10, "Site 6"),
+            (0, "Яндекс"),
+            (1, "Google"),
+            (2, "YouTube"),
+            (3, "Steam"),
+            (4, "Google Диск"),
+            (5, "Site 0"),
+            (9, "Site 4"),
+            (11, "Site 6"),
         ] {
             wait_for(|| {
                 let hwnd = GetDlgItem(frame, (DIAL_BASE + slot) as i32);
@@ -416,6 +458,8 @@ fn restores_background_sites_without_creating_webview() {
         let bar = GetDlgItem(frame, 95);
         wait_for(|| (IsWindowVisible(bar) != 0).then_some(()));
         SendMessageW(frame, WM_VSCROLL, SB_BOTTOM as usize, bar as isize);
+        wait_for(|| (text(GetDlgItem(frame, DIAL_BASE as i32)) == "Добавить сайт").then_some(()));
+        SendMessageW(frame, WM_VSCROLL, SB_LINEUP as usize, bar as isize);
         wait_for(|| {
             (0..4)
                 .any(|i| text(GetDlgItem(frame, (DIAL_BASE + i) as i32)) == "Site 6")

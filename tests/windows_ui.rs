@@ -345,11 +345,11 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
             null_mut(),
             0,
             0,
-            scale(1160),
+            scale(840),
             scale(520),
             SWP_NOMOVE | SWP_NOZORDER,
         );
-        for _ in 0..8 {
+        for _ in 0..4 {
             PostMessageW(
                 frame,
                 gg_browser::chrome::ACTION,
@@ -358,8 +358,8 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
             );
         }
         let overflow = GetDlgItem(frame, 19);
-        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 274)) != 0).then_some(()));
-        for width in [550, 1160, 550, 1160] {
+        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 266)) != 0).then_some(()));
+        for width in [550, 840, 550, 840] {
             SetWindowPos(
                 frame,
                 null_mut(),
@@ -371,7 +371,7 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
             );
             wait_for(|| ((IsWindowVisible(overflow) != 0) == (width == 550)).then_some(()));
             let mut selected = 0;
-            for slot in 0..10 {
+            for slot in 0..6 {
                 let body = GetDlgItem(frame, 256 + slot * 2);
                 if IsWindowVisible(body) == 0 {
                     break;

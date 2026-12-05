@@ -1,6 +1,7 @@
 //! Native controls live on the UI thread. WebView2 is created on the first site navigation.
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 mod grid;
+pub use grid::{DIAL_CONTEXT, DIAL_OPEN, TileLocation, menu as dial_menu};
 mod icons;
 use icons::{icon, magnifier};
 pub mod options;
@@ -406,22 +407,6 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC) {
         );
         magnifier(dc, r.left + s(22), (r.top + r.bottom) / 2, s(6), p.muted);
         if !photo && r.top > s(156) {
-            let mut label = RECT {
-                left: r.left,
-                top: r.bottom + s(18),
-                right: r.right,
-                bottom: r.bottom + s(41),
-            };
-            SelectObject(dc, GetPropW(hwnd, w!("GG.LabelFont")));
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, p.muted);
-            DrawTextW(
-                dc,
-                w!("Быстрый доступ"),
-                -1,
-                &mut label,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
             let y = r.top - s(47);
             let wordmark = RECT {
                 left: r.left,
@@ -507,7 +492,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         }
         WM_DESTROY => {
             RemovePropW(hwnd, w!("GG.HeroFont"));
-            RemovePropW(hwnd, w!("GG.LabelFont"));
             RemovePropW(hwnd, w!("GG.DialWallpaper"));
             PostQuitMessage(0);
             0
@@ -601,7 +585,6 @@ pub const BOOKMARKS: usize = 90;
 pub const SAVE_BOOKMARK: usize = 91;
 pub const SAVE_TILE: usize = 92;
 pub const REMOVE_BOOKMARK: usize = 93;
-pub const REMOVE_TILE: usize = 94;
 pub const WALLPAPER: usize = 98;
 pub const CLEAR_WALLPAPER: usize = 99;
 pub const RESTORE_SESSION: usize = 97;
@@ -612,6 +595,7 @@ pub struct Controls {
     grid: grid::Grid,
     scroll: HWND,
     pub extra_tiles: Vec<crate::settings::Shortcut>,
+    pub settings_page: Option<options::Page>,
     strip: tabs::Strip,
     pub frame: HWND,
     pub edit: HWND,
@@ -650,6 +634,7 @@ impl Controls {
             hInstance: instance,
             lpszClassName: class,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: LoadIconW(instance, 101usize as _),
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
@@ -671,6 +656,20 @@ impl Controls {
         );
         if frame.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
+        }
+        if !wc.hIcon.is_null() {
+            SendMessageW(frame, WM_SETICON, ICON_BIG as usize, wc.hIcon as isize);
+        }
+        let small_icon = LoadImageW(
+            instance,
+            101usize as _,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        );
+        if !small_icon.is_null() {
+            SendMessageW(frame, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
         }
         let init = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -733,7 +732,6 @@ impl Controls {
         let label_font = font(15 * dpi / 96, FW_NORMAL);
         let hero_font = font(38 * dpi / 96, FW_SEMIBOLD);
         SetPropW(frame, w!("GG.HeroFont"), hero_font);
-        SetPropW(frame, w!("GG.LabelFont"), label_font);
         for h in buttons.into_iter().chain([
             edit, search, status, plus, overflow, star, search_go, customize,
         ]) {
@@ -792,6 +790,7 @@ impl Controls {
             grid: Default::default(),
             scroll,
             extra_tiles: Vec::new(),
+            settings_page: None,
             strip: Default::default(),
             frame,
             edit,
@@ -840,7 +839,10 @@ impl Controls {
         );
     }
 
-    pub unsafe fn start_page(&self, home: bool) {
+    pub unsafe fn start_page(&self, home: bool, settings: bool) {
+        if let Some(page) = &self.settings_page {
+            page.show(settings);
+        }
         let dial = home && self.settings.home == Home::Dial;
         if !dial {
             self.hide_grid();
@@ -853,7 +855,7 @@ impl Controls {
         for hwnd in [self.search, self.search_go, self.customize] {
             ShowWindow(hwnd, if dial { SW_SHOW } else { SW_HIDE });
         }
-        EnableWindow(self.star, (!home) as i32);
+        EnableWindow(self.star, (!home && !settings) as i32);
         InvalidateRect(self.frame, null(), 0);
     }
 
@@ -915,7 +917,7 @@ impl Controls {
                 s(34),
             );
             let grid_width = (w - s(68)).min(s(782));
-            let grid_y = y + if compact { s(65) } else { s(95) };
+            let grid_y = y + s(66);
             self.layout_grid(
                 (w - grid_width) / 2,
                 grid_y,
@@ -929,7 +931,11 @@ impl Controls {
         } else {
             0
         };
-        move_control(self.page, 0, s(TOP), w, (h - s(TOP) - footer).max(1));
+        let page_height = (h - s(TOP) - footer).max(1);
+        move_control(self.page, 0, s(TOP), w, page_height);
+        if let Some(page) = &self.settings_page {
+            page.resize(s(TOP), w, page_height);
+        }
         move_control(
             self.status,
             s(15),
@@ -997,7 +1003,6 @@ impl Controls {
                     "Экспресс-панель",
                     &[
                         (SAVE_TILE, "Добавить текущий сайт"),
-                        (REMOVE_TILE, "Удалить дополнительный ярлык…"),
                         (WALLPAPER, "Выбрать фоновое изображение…"),
                         (CLEAR_WALLPAPER, "Вернуть фон темы"),
                     ][..],

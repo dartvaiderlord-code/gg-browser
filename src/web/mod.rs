@@ -171,10 +171,28 @@ struct Browser {
 }
 impl Browser {
     fn save_session(&self) -> std::io::Result<()> {
-        let tabs: Vec<_> = self.tabs.iter().map(|t| (&t.url, &t.title)).collect();
+        let mut active = self.active;
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                if t.url == options::URL {
+                    if i < self.active {
+                        active -= 1;
+                    }
+                    None
+                } else {
+                    Some((&t.url, &t.title))
+                }
+            })
+            .collect();
         let path = library::profile()?.join("web-session.json");
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(&(self.active, tabs))?)?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec(&(active.min(tabs.len().saturating_sub(1)), tabs))?,
+        )?;
         std::fs::rename(tmp, path)
     }
     unsafe fn restore(&mut self) -> bool {
@@ -273,13 +291,14 @@ impl Browser {
     }
     unsafe fn display(&self) {
         let t = &self.tabs[self.active];
-        let home = t.view.is_none() && t.pending.is_none();
+        let settings = t.url == options::URL;
+        let home = !settings && t.view.is_none() && t.pending.is_none();
         self.ui.tab_selected(self.active);
         let address = display_url(&t.url);
         title(self.ui.edit, t.draft.as_deref().unwrap_or(&address));
         title(self.ui.frame, &format!("{} — GG Browser", t.title));
         self.feedback(&t.status);
-        self.ui.start_page(home);
+        self.ui.start_page(home, settings);
         self.layout();
         if let Some(v) = &t.view {
             v.resume();
@@ -332,7 +351,7 @@ impl Browser {
         let focus_was_closed = self.ui.focused_tab() == Some(i);
         let active_id = self.tabs[self.active].id;
         let closed = self.tabs.remove(i);
-        if !closed.url.is_empty() {
+        if !closed.url.is_empty() && closed.url != options::URL {
             if self.closed.len() == 32 {
                 self.closed.pop_front();
             }
@@ -621,8 +640,70 @@ impl Browser {
             }
         }
     }
+    unsafe fn open_settings(&mut self) -> std::result::Result<(), String> {
+        if let Some(i) = self.tabs.iter().position(|tab| tab.url == options::URL) {
+            self.select(i);
+            return Ok(());
+        }
+        if let Some(page) = &self.ui.settings_page {
+            page.reset();
+        } else {
+            self.ui.settings_page = Some(options::Page::new(&self.ui)?);
+        }
+        let i = self.tab(true);
+        self.tabs[i].url = options::URL.into();
+        self.tabs[i].title = "Настройки".into();
+        self.label(i, false);
+        self.select(i);
+        if let Some(page) = &self.ui.settings_page {
+            page.focus();
+        }
+        Ok(())
+    }
+
+    unsafe fn dial_action(&mut self, slot: usize, context: Option<isize>) {
+        let active = &self.tabs[self.active];
+        if active.url == options::URL
+            || active.view.is_some()
+            || active.pending.is_some()
+            || self.ui.settings.home != gg_browser::settings::Home::Dial
+        {
+            return;
+        }
+        let Some((site, location)) = self.ui.tile(slot) else {
+            return;
+        };
+        let site = site.clone();
+        let action = context.map_or(1, |point| dial_menu(self.ui.frame, slot, point));
+        match action {
+            1 => self.deferred_tab(Some(site.url)),
+            2 => {
+                let result = match location {
+                    TileLocation::Builtin(index) => options::remove_builtin(index, &site),
+                    TileLocation::Saved => {
+                        library::remove("Dial", &site.url).map(|()| options::notify_windows())
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        self.ui.reload_settings();
+                        if let Err(e) = self.refresh_tiles() {
+                            self.feedback(&e.to_string());
+                        }
+                        self.layout();
+                    }
+                    Err(e) => {
+                        self.feedback(&e.to_string());
+                        self.layout();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     unsafe fn saved_links(&mut self, action: usize) -> std::io::Result<()> {
-        let folder = if matches!(action, SAVE_TILE | REMOVE_TILE) {
+        let folder = if action == SAVE_TILE {
             "Dial"
         } else {
             "Bookmarks"
@@ -655,15 +736,11 @@ impl Browser {
         }
         let links = library::read(folder)?;
         if links.is_empty() {
-            self.feedback(if folder=="Dial" {"Чтобы добавить сайт, откройте его и выберите в меню «Добавить сайт на экспресс-панель»"} else {"Закладок пока нет. Откройте сайт и нажмите Ctrl+D"});
+            self.feedback("Закладок пока нет. Откройте сайт и нажмите Ctrl+D");
         } else if let Some(i) = library::choose(self.ui.frame, &links) {
             let url = &links[i].url;
-            if matches!(action, REMOVE_BOOKMARK | REMOVE_TILE) {
+            if action == REMOVE_BOOKMARK {
                 library::remove(folder, url)?;
-                if action == REMOVE_TILE {
-                    self.refresh_tiles()?;
-                    self.display();
-                }
             } else {
                 self.navigate(self.active, url.clone());
             }
@@ -673,14 +750,23 @@ impl Browser {
     unsafe fn action(&mut self, action: usize) -> WinResult<()> {
         let i = self.active;
         match action {
-            GO | HOME_SEARCH => match self.ui.settings.search.resolve(&value(if action == GO {
-                self.ui.edit
-            } else {
-                self.ui.search
-            })) {
-                Ok(url) => self.navigate(i, url.into()),
-                Err(e) => self.feedback(&e),
-            },
+            GO | HOME_SEARCH => {
+                let input = value(if action == GO {
+                    self.ui.edit
+                } else {
+                    self.ui.search
+                });
+                if input.trim().trim_end_matches('/') == options::URL {
+                    if let Err(error) = self.open_settings() {
+                        self.feedback(&error);
+                    }
+                } else {
+                    match self.ui.settings.search.resolve(&input) {
+                        Ok(url) => self.navigate(i, url.into()),
+                        Err(e) => self.feedback(&e),
+                    }
+                }
+            }
             RESTORE_SESSION => {
                 if let Err(e) = library::toggle_restore() {
                     self.feedback(&e.to_string());
@@ -698,21 +784,26 @@ impl Browser {
                     self.navigate(tab, url);
                 }
             }
-            SAVE_TILE | SAVE_BOOKMARK | BOOKMARKS | REMOVE_BOOKMARK | REMOVE_TILE => {
+            SAVE_TILE | SAVE_BOOKMARK | BOOKMARKS | REMOVE_BOOKMARK => {
                 if let Err(e) = self.saved_links(action) {
                     self.feedback(&e.to_string());
                 }
             }
             options::OPTIONS => {
-                if let Err(e) = options::show(&self.ui) {
+                if let Err(e) = self.open_settings() {
                     message(&e);
                 }
             }
             id if id >= options::DIAL_BASE => {
-                if let Some(tile) = self.ui.tile(id - options::DIAL_BASE) {
+                if let Some((tile, _)) = self.ui.tile(id - options::DIAL_BASE) {
                     self.navigate(i, tile.url.clone());
                 } else if let Err(error) = options::add_site(&self.ui) {
                     message(&error);
+                }
+            }
+            RELOAD if self.tabs[i].url == options::URL => {
+                if let Some(page) = &self.ui.settings_page {
+                    page.reset();
                 }
             }
             RELOAD if self.tabs[i].view.is_none() && !self.tabs[i].url.is_empty() => {
@@ -782,6 +873,9 @@ impl Browser {
             options::OPTIONS_CHANGED => {
                 let previous = self.ui.settings.suspend_tabs;
                 self.ui.reload_settings();
+                if let Err(e) = self.refresh_tiles() {
+                    self.feedback(&e.to_string());
+                }
                 if self.ui.settings.suspend_tabs != previous {
                     self.update_memory_policy();
                 }
@@ -814,6 +908,8 @@ impl Browser {
                     }
                 }
             }
+            DIAL_OPEN => self.dial_action(msg.wParam, None),
+            DIAL_CONTEXT => self.dial_action(msg.wParam, Some(msg.lParam)),
             LAYOUT => self.layout(),
             WM_TIMER if msg.hwnd == self.ui.frame && msg.wParam == memory::MEMORY_TIMER => {
                 self.memory_tick()

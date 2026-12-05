@@ -9,6 +9,40 @@ pub(super) struct Grid {
     buttons: RefCell<Vec<HWND>>,
     first: Cell<usize>,
 }
+pub const DIAL_CONTEXT: u32 = WM_APP + 42;
+pub const DIAL_OPEN: u32 = WM_APP + 43;
+
+pub enum TileLocation {
+    Builtin(usize),
+    Saved,
+}
+
+pub unsafe fn menu(frame: HWND, slot: usize, position: isize) -> usize {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return 0;
+    }
+    AppendMenuW(menu, MF_STRING, 1, w!("Открыть в новой вкладке"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, 2, w!("Убрать с экспресс-панели"));
+    if position == -1 {
+        return popup(frame, GetDlgItem(frame, (DIAL_BASE + slot) as i32), menu);
+    }
+    let x = position as i16 as i32;
+    let y = (position >> 16) as i16 as i32;
+    let command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        x,
+        y,
+        0,
+        frame,
+        null(),
+    );
+    DestroyMenu(menu);
+    command as usize
+}
+
 impl Controls {
     fn links(&self) -> impl Iterator<Item = &Shortcut> {
         self.settings
@@ -17,14 +51,23 @@ impl Controls {
             .filter(|s| !s.url.is_empty())
             .chain(&self.extra_tiles)
     }
-    pub fn tile(&self, slot: usize) -> Option<&Shortcut> {
+    pub fn tile(&self, slot: usize) -> Option<(&Shortcut, TileLocation)> {
         let index = self.grid.first.get().checked_add(slot)?;
-        let mut primary = self.settings.shortcuts.iter().filter(|s| !s.url.is_empty());
+        let mut primary = self
+            .settings
+            .shortcuts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.url.is_empty());
         let count = primary.clone().count();
         if index < count {
-            primary.nth(index)
+            primary
+                .nth(index)
+                .map(|(i, item)| (item, TileLocation::Builtin(i)))
         } else {
-            self.extra_tiles.get(index - count)
+            self.extra_tiles
+                .get(index - count)
+                .map(|item| (item, TileLocation::Saved))
         }
     }
     pub(super) unsafe fn hide_grid(&self) {
@@ -86,7 +129,9 @@ impl Controls {
             }
             let b = buttons[slot];
             let link = self.tile(slot);
-            let name = link.map_or("Добавить сайт", |site| site.name.as_str());
+            let name = link
+                .as_ref()
+                .map_or("Добавить сайт", |(site, _)| site.name.as_str());
             if value(b) != name {
                 title(b, name);
             }

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="GG Browser">
+ <defs>
+  <linearGradient id="lime" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+   <stop offset="0" stop-color="#96cf32"/>
+   <stop offset=".48" stop-color="#76b716"/>
+   <stop offset="1" stop-color="#4d9017"/>
+  </linearGradient>
+  <path id="g" d="M 318,337 C 390,337 444,367 477,416 L 415,458 C 391,426 363,409 320,409 C 260,409 225,452 225,513 C 225,575 261,616 322,616 C 361,616 385,607 407,588 L 407,554 L 319,554 L 319,488 L 481,488 L 481,625 C 441,667 385,687 321,687 C 214,687 146,613 146,513 C 146,411 218,337 318,337 Z"/>
+ </defs>
+ <rect x="36" y="36" width="952" height="952" rx="216" fill="url(#lime)"/>
+ <g fill="#ffffff" transform="translate(25 0)">
+  <use href="#g" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#g"/>
+  <use href="#g" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#g" x="371"/>
+ </g>
+</svg>

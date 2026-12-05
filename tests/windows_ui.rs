@@ -194,10 +194,19 @@ fn webview2_navigation() {
             gg_browser::chrome::options::OPTIONS,
             0,
         );
-        let dialog =
-            wait_for(|| find_window(w!("GGBrowserSettings"), Some(app.0.id()), "Настройки"));
-        SendMessageW(GetDlgItem(dialog, 104), BM_CLICK, 0, 0);
-        SendMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
+        let page = wait_for(|| {
+            let page = FindWindowExW(frame, null_mut(), w!("GGBrowserSettings"), null());
+            (IsWindowVisible(page) != 0).then_some(page)
+        });
+        assert_eq!(text(GetDlgItem(frame, 7)), "gg://settings");
+        assert!(GetDlgItem(page, 110).is_null());
+        SendMessageW(GetDlgItem(page, 104), BM_CLICK, 0, 0);
+        SendMessageW(GetDlgItem(page, IDOK), BM_CLICK, 0, 0);
+        wait_for(|| (text(GetDlgItem(page, 122)) == "Настройки сохранены").then_some(()));
+        SendMessageW(GetDlgItem(frame, 259), BM_CLICK, 0, 0);
+        wait_for(|| {
+            (IsWindowVisible(page) == 0 && text(frame).contains("Ad blocked")).then_some(())
+        });
         SendMessageW(GetDlgItem(frame, 4), BM_CLICK, 0, 0);
         wait_title("Ad allowed");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
@@ -337,6 +346,26 @@ fn closes_inactive_middle_tab_and_adds_site_from_panel() {
         SendMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
         wait_for(|| (text(GetDlgItem(frame, add)) == "Example").then_some(()));
         assert!(!profile.join("WebView2").exists());
+
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{
+            Foundation::FreeLibrary,
+            System::LibraryLoader::{LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW},
+        };
+        let exe: Vec<_> = browser_exe().as_os_str().encode_wide().chain([0]).collect();
+        let module = LoadLibraryExW(exe.as_ptr(), null_mut(), LOAD_LIBRARY_AS_DATAFILE);
+        assert!(!module.is_null());
+        let icon = LoadImageW(module, 101usize as _, IMAGE_ICON, 32, 32, 0);
+        assert!(!icon.is_null());
+        DestroyIcon(icon);
+        FreeLibrary(module);
+        let first_tile = GetDlgItem(frame, DIAL_BASE as i32);
+        SendMessageW(first_tile, WM_MBUTTONUP, 0, 0);
+        wait_for(|| (text(GetDlgItem(frame, 260)) == "ya.ru").then_some(()));
+        assert_eq!(text(edit), "draft address");
+        assert!(!profile.join("WebView2").exists());
+        SendMessageW(GetDlgItem(frame, 261), BM_CLICK, 0, 0);
+        wait_for(|| (IsWindowVisible(GetDlgItem(frame, 260)) == 0).then_some(()));
 
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(frame).max(96) as i32;
         let scale = |pixels| pixels * dpi / 96;

@@ -325,6 +325,17 @@ unsafe extern "system" fn button_proc(
     _: usize,
 ) -> isize {
     let id = GetDlgCtrlID(hwnd) as usize;
+    if id >= DIAL_BASE && GetPropW(hwnd, w!("GG.DialAdd")).is_null() {
+        let signal = match msg {
+            WM_CONTEXTMENU => Some(DIAL_CONTEXT),
+            WM_MBUTTONUP => Some(DIAL_OPEN),
+            _ => None,
+        };
+        if let Some(signal) = signal {
+            PostMessageW(GetParent(hwnd), signal, id - DIAL_BASE, lp);
+            return 0;
+        }
+    }
     let close = (FIRST..DIAL_BASE).contains(&id) && id & 1 != 0;
     if close || id == NEW_TAB {
         match msg {

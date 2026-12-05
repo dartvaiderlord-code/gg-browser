@@ -166,3 +166,12 @@ pub(super) unsafe fn magnifier(dc: HDC, x: i32, y: i32, radius: i32, color: u32)
         stroke.lines(&[(3.6, 3.6), (7., 7.)]);
     }
 }
+
+pub(super) unsafe fn checkmark(dc: HDC, rect: RECT, color: u32) {
+    let x = (rect.left + rect.right) as f32 / 2.;
+    let y = (rect.top + rect.bottom) as f32 / 2.;
+    let unit = (rect.bottom - rect.top) as f32 / 18.;
+    if let Some(stroke) = Stroke::new(dc, x, y, unit, color) {
+        stroke.lines(&[(-4.5, 0.), (-1.3, 3.), (4.6, -3.6)]);
+    }
+}

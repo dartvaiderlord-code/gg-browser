@@ -1,6 +1,6 @@
 [package]
 name = "gg-browser"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.93"
 description = "A lightweight Windows browser with a native Rust interface"
@@ -31,3 +31,4 @@ windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
 
 [build-dependencies]
 embed-manifest = "1.5.1"
+embed-resource = "3.0"
